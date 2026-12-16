@@ -9,6 +9,9 @@
 #include <sys/sysctl.h>
 #include <math.h>
 #include <dispatch/dispatch.h>
+#if __has_include(<os/os_sync_wait_on_address.h>)
+#include <os/os_sync_wait_on_address.h>
+#endif
 #include "neon/decode.h"
 
 // Compile the single-token graph once. Offsets stay in words just as in
@@ -65,8 +68,7 @@ struct CPU {
     int prompt, total, end, pos;
     float cs[2][2][64];
     block_q8_0 mix_input[2][256];
-    // One epoch per worker on its own cache line. Writers never share a
-    // line, so a barrier costs one store and a scan of the other slots.
+    // One epoch per cache line. The low bit indicates possible sleepers.
     struct {
         _Alignas(128) atomic_uint epoch;
     } slot[64];
@@ -665,11 +667,49 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
     }
 }
 
+#if __has_include(<os/os_sync_wait_on_address.h>)
+// Keep short waits in userspace. If a worker is descheduled, spinning
+// through its entire time slice can keep it from running again.
+__attribute__((availability(macos, introduced=14.4)))
+static void wait_epoch(atomic_uint *slot, unsigned e) {
+    uint64_t start = 0;
+    unsigned spins = 0;
+    while (atomic_load_explicit(slot, memory_order_acquire) < e) {
+        __asm__ volatile("yield");
+        if (++spins % 256)
+            continue;
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        if (!start)
+            start = now;
+        if (now - start < 25000)
+            continue;
+
+        // Only mark the previous epoch. If the arrival races us, either
+        // it sees the bit or the kernel observes that the value changed.
+        unsigned previous = e - 2;
+        atomic_compare_exchange_strong_explicit(slot, &previous, e - 1, memory_order_relaxed, memory_order_relaxed);
+        while (atomic_load_explicit(slot, memory_order_acquire) < e)
+            os_sync_wait_on_address(slot, e - 1, sizeof(*slot), OS_SYNC_WAIT_ON_ADDRESS_NONE);
+        return;
+    }
+}
+#endif
+
 // Each arrival publishes a worker's writes. A worker entering the next
 // operation cannot pass its next barrier until every worker has reached
 // this one, so the epochs only need to be reset between tokens.
 static void barrier(CPU *d, int id, int nt, unsigned *epoch) {
-    unsigned e = ++*epoch;
+    unsigned e = (*epoch += 2);
+#if __has_include(<os/os_sync_wait_on_address.h>)
+    if (__builtin_available(macOS 14.4, *)) {
+        atomic_uint *mine = &d->slot[id].epoch;
+        if (atomic_exchange_explicit(mine, e, memory_order_release) & 1)
+            os_sync_wake_by_address_all(mine, sizeof(*mine), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        for (int j = 0; j < nt; j++)
+            wait_epoch(&d->slot[j].epoch, e);
+        return;
+    }
+#endif
     atomic_store_explicit(&d->slot[id].epoch, e, memory_order_release);
     for (int j = 0; j < nt; j++)
         while (atomic_load_explicit(&d->slot[j].epoch, memory_order_acquire) < e)
@@ -1069,8 +1109,7 @@ static void execute(CPU *d, int id) {
     }
 }
 
-// Keep workers alive for a whole session. Sleep between calls, spin only
-// at graph dependencies within a single token.
+// Keep workers alive for a whole session. Sleep between calls.
 static void *worker_main(void *arg) {
     Worker *w = arg;
     CPU *d = w->cpu;

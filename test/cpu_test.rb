@@ -41,6 +41,31 @@ class CPUDeviceTest < Minitest::Test
     end
   end
 
+  def test_worker_barrier
+    # Rotate across worker slices at every step. Each projection must see
+    # the preceding writes, including when there are more workers than cores.
+    rows = Array.new(256) { |i| Array.new(256,0).tap { |r| r[(i+37)%256] = 1 } }.flatten.pack('e*')
+    commands = Array.new(8) do |i|
+      args = [i*256*256, i%2*256, (i+1)%2*256, 256, 256, 1, 0, 1]
+      ['mv_f32',256,1,args.pack('L*')]
+    end
+    Tempfile.create('cpu-barrier') do |f|
+      f.binmode
+      f.write(rows*commands.size)
+      f.flush
+      dev = CPUDevice.open(f.fileno,[0,f.size],512*4,16,16,commands,0)
+      values = (0...256).to_a
+      dev.write(0,values.pack('e*'))
+      16.times do |pos|
+        dev.run(pos,true)
+        values.rotate!(37*commands.size)
+        assert_equal values,dev.read(0,256*4).unpack('e*')
+      end
+    ensure
+      dev&.close
+    end
+  end
+
   def test_shared_q8_input
     # Project the same normalized vector twice. Only the first projection
     # can reuse the input packed by the four RMS stream owners.
