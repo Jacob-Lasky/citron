@@ -24,11 +24,11 @@ class PromptCacheTest < Minitest::Test
       @tokens.concat(ids)
       yield n,ids.size
     end
-    def transfer_kv(n, data=nil)
-      if data
+    def transfer_kv(n, data, stored_tokens=nil)
+      if stored_tokens
         @rows = data.first(n)
       else
-        @rows.first(n)
+        data.concat(@rows.first(n))
       end
     end
   end
@@ -57,24 +57,60 @@ class PromptCacheTest < Minitest::Test
     assert_equal 512, Citron::Qwen4.prefill_batch(65536,model:model,verifier:true)
   end
 
+  def test_vulkan_kv_chunks
+    skip unless ENV['CITRON_VULKAN_MODEL'] && defined?(Citron::Compute::Context)
+    vk = Citron::Compute
+    io = Citron::SpillFile.open
+    vk.open(4096,File.expand_path('../build/prepare.spv',__dir__)) do |ctx,arena|
+      # A final partial chunk and a nonzero file offset exercise both cursors.
+      bytes = (1..37).to_a.pack('L*')
+      arena[0,bytes.size] = bytes
+      vk.check(vk.upload(ctx))
+      vk::TransferArena.new(ctx,[[0,16]])
+      vk.transfer_kv(ctx,0,0,64,bytes.size,io.fileno,11,false)
+      assert_equal bytes,io.pread(bytes.size,11)
+      vk.transfer_kv(ctx,512,0,64,bytes.size,io.fileno,11,true)
+      assert_equal bytes,vk.transfer_kv(ctx,512,0,64,bytes.size,nil,nil,false)
+      io.truncate(11+bytes.size-1)
+      assert_raises(IOError) { vk.transfer_kv(ctx,512,0,64,bytes.size,io.fileno,11,true) }
+    end
+  ensure
+    io&.close
+  end
+
   def test_vulkan_session_restore
     path = ENV['CITRON_VULKAN_MODEL']
     skip unless path && defined?(Citron::Compute::Context)
-    c = Citron::PromptCache.new(Citron::GGUF.new(path),nil,4096,sessions:2)
-    # Exercise a full prompt batch and a tail before switching sessions.
-    a = Array.new(69) { |i| 100+i }
-    assert_equal 0,warm(c,a,'a')
-    target = c.instance_variable_get(:@target)
-    expected = target.step(a.last)
-    assert_equal 0,warm(c,a.reverse,'b')
-    assert_equal a.size-1,warm(c,a,'a')
-    assert_equal expected,target.step(a.last)
-  ensure
-    c&.close
+    [:file,:ram].each do |storage|
+      c = Citron::PromptCache.new(Citron::GGUF.new(path),nil,4096,sessions:2,storage:storage)
+      # Exercise a full prompt batch and a tail before switching sessions.
+      a = Array.new(69) { |i| 100+i }
+      assert_equal 0,warm(c,a,'a')
+      target = c.instance_variable_get(:@target)
+      expected = [a.last,3].map { |id| target.step(id) }
+      assert_equal 0,warm(c,a.reverse,'b')
+      kv = c.instance_variable_get(:@parked).first.kv
+      if storage == :file
+        assert_kind_of File,kv
+        assert_equal target.kv_bytes(a.size+1),kv.size
+        refute File.exist?(kv.path)
+      else
+        assert_kind_of Array,kv
+        assert_nil c.instance_variable_get(:@spill)
+      end
+      # First restore a shorter prefix, then the live end of the sequence.
+      assert_equal a.size-1,warm(c,a,'a')
+      assert_equal expected.first,target.step(a.last)
+      assert_equal a.size-1,warm(c,a.reverse,'b')
+      assert_equal a.size,warm(c,a+[3],'a')
+      assert_equal expected.last,target.step(3)
+    ensure
+      c&.close
+    end
   end
 
   def with_cache(sessions: 4, ram_mib: 8192)
-    cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
+    cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib,storage: :ram)
     open = ->(*, **, &ready) { ready.call(Target.new) }
     Citron::Qwen4Verifier.stub(:open, open) { yield cache }
   ensure

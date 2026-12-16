@@ -285,9 +285,9 @@ module Citron
     def state_bytes = @active.sum { |g,_,_| g.zero.sum { |_,words| words*4 } }
     def kv_bytes(tokens) = @active.sum { |g,_,_| g.kv_bytes(tokens) }
 
-    def transfer_kv(tokens, data = nil)
-      reader = data&.each
-      @active.flat_map { |g,ctx,_| g.transfer_kv(ctx,tokens,reader) }
+    def transfer_kv(tokens, kv, stored_tokens = nil)
+      pos = 0
+      @active.each { |g,ctx,_| pos = g.transfer_kv(ctx,tokens,kv,stored_tokens,pos) }
     end
 
     def snapshot

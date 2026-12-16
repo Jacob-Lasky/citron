@@ -2,7 +2,7 @@ require 'tmpdir'
 require_relative 'generation'
 
 module Citron
-  # Metal checkpoints spill to a file in TMPDIR that is unlinked as soon as
+  # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
   # it is opened: they cost disk space instead of memory, and the space is
   # freed whenever the process exits. The page cache keeps recent ones warm.
   class SpillFile
@@ -21,19 +21,28 @@ module Citron
       @slot, @free, @refs = slot_bytes, [], []
     end
 
-    def store(data)
-      raise ArgumentError, 'checkpoint larger than its slot' if data.bytesize > @slot
+    # Save each state range directly, without joining a whole checkpoint in RAM.
+    def store(parts)
+      raise ArgumentError, 'checkpoint larger than its slot' if parts.sum(&:bytesize) > @slot
       index = @free.last || @refs.size
-      raise IOError, 'short checkpoint write' unless @io.pwrite(data,index*@slot) == data.bytesize
+      pos = index*@slot
+      parts.each do |data|
+        raise IOError, 'short checkpoint write' unless @io.pwrite(data,pos) == data.bytesize
+        pos += data.bytesize
+      end
       @free.pop
       @refs[index] = 1
       index
     end
 
-    def load(index,bytes)
-      data = @io.pread(bytes,index*@slot)
-      raise IOError, 'short checkpoint read' unless data.bytesize == bytes
-      data
+    def load(index,sizes)
+      pos = index*@slot
+      sizes.map do |bytes|
+        data = @io.pread(bytes,pos)
+        raise IOError, 'short checkpoint read' unless data.bytesize == bytes
+        pos += bytes
+        data
+      end
     end
 
     # An unkeyed fork may still use a checkpoint held by the parked branch.
@@ -54,8 +63,10 @@ module Citron
     attr_reader :cached_tokens
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
-                   images: nil, metal: false, mtp: false, cpu_threads: nil, cpu_attention: :int8)
+                   storage: CACHE_STORAGE, images: nil, metal: false, mtp: false, cpu_threads: nil, cpu_attention: :int8)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
+      raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
+      @file_backed = storage == :file
       @images = images
       @metal, @mtp, @cpu_threads, @cpu_attention = metal, mtp, cpu_threads, cpu_attention
       @looped = Weights.loop_adapter(looped) if looped
@@ -78,7 +89,6 @@ module Citron
       self.checkpoints = {}
     end
 
-    # Metal stores [slot, embedding history] instead of the state itself.
     # Replacing the table returns slots that no checkpoint uses any more.
     private def checkpoints=(table)
       if @spill
@@ -91,17 +101,27 @@ module Citron
     # Position 0 has no checkpoint: nil states reset the target.
     private def saved_state(entry)
       target, draft = entry
-      return [target,draft] unless @spill && target
-      [[@spill.load(target.first,@target.state_bytes),target.last],draft]
+      return [target,draft] unless @file_backed && target
+      slot, sizes, history = target
+      parts = @spill.load(slot,sizes)
+      draft = [draft[0],draft[1],parts.pop(draft.last)] if draft
+      [[@metal ? parts.first : parts,history],draft]
     end
 
     private def snapshot
-      target = @target.snapshot
-      if @metal
-        @spill ||= SpillFile.new(@target.state_bytes)
-        target = [@spill.store(target.first),target.last]
+      target, draft = @target.snapshot, @drafter&.snapshot
+      return [target,draft] unless @file_backed
+
+      # The target and drafter share one slot. Keep the embedding history
+      # and draft ring positions with the range lengths in memory.
+      parts = Array(target.first)
+      if draft
+        first, next_pos, ranges = draft
+        parts += ranges
+        draft = [first,next_pos,ranges.size]
       end
-      [target,@drafter&.snapshot]
+      @spill ||= SpillFile.new(state_bytes)
+      [[@spill.store(parts),parts.map(&:bytesize),target.last],draft]
     end
 
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
@@ -239,11 +259,7 @@ module Citron
 
     def resume(entry,position)
       park unless entry.key && entry.key == @key
-      if @metal
-        @target.transfer_kv(position,entry.kv,entry.tokens.size)
-      else
-        @target.transfer_kv(position,entry.kv)
-      end
+      @target.transfer_kv(position,entry.kv,entry.tokens.size)
       @target.tokens.replace(entry.tokens.first(position))
       state = position == entry.tokens.size ? [entry.target,entry.draft] : entry.checkpoints.fetch(position)
       target,draft = saved_state(state)
@@ -251,7 +267,7 @@ module Citron
       @drafter&.rewind(draft)
       self.checkpoints = {}
       @checkpoints = entry.checkpoints.select { |n,_| n <= position }
-      @checkpoints.each_value { |t,_| @spill.retain(t.first) } if @metal
+      @checkpoints.each_value { |t,_| @spill.retain(t.first) } if @file_backed
     ensure
       discard(entry)
     end
@@ -260,7 +276,7 @@ module Citron
     def parked_bytes = @parked.sum(&:bytes)
 
     def discard(entry)
-      return unless @metal
+      return unless @file_backed
       entry.kv.close
       @spill.release(entry.target.first)
       entry.checkpoints.each_value { |target,_| @spill.release(target.first) }
@@ -281,29 +297,24 @@ module Citron
       end
       points = @checkpoints.dup
       # A prefill-only request already saved the live end of the sequence.
-      tip = points.delete(tokens.size) if @metal
+      tip = points.delete(tokens.size)
       points.shift until points.empty? || bytes + points.size*state_bytes <= @budget
       bytes += points.size*state_bytes
       trim_parked(max_entries-1, bytes)
-      if @metal
-        kv = SpillFile.open
-        begin
-          @target.transfer_kv(tokens.size,kv)
-          if tip
-            target,draft = tip
-            @spill.retain(target.first)
-            points[tokens.size] = tip
-          else
-            target,draft = snapshot
-          end
-          points.each_value { |state,_| @spill.retain(state.first) }
-        rescue StandardError
-          kv.close
-          raise
+      kv = @file_backed ? SpillFile.open : []
+      begin
+        @target.transfer_kv(tokens.size,kv)
+        if tip
+          target,draft = tip
+          @spill&.retain(target.first)
+          points[tokens.size] = tip
+        else
+          target,draft = snapshot
         end
-      else
-        kv = @target.transfer_kv(tokens.size)
-        target,draft = snapshot
+        points.each_value { |state,_| @spill.retain(state.first) } if @file_backed
+      rescue StandardError
+        kv.close if @file_backed
+        raise
       end
       @parked << Parked.new(@key,tokens.dup,kv,target,draft,points,bytes)
     end

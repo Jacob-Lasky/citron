@@ -45,7 +45,7 @@ class PromptSpillTest < Minitest::Test
   end
 
   def cache(target = SessionTarget.new, sessions:4, ram_mib:8192)
-    c = Citron::PromptCache.new(nil,nil,1 << 20,sessions:sessions,metal:true,ram_mib:ram_mib)
+    c = Citron::PromptCache.new(nil,nil,1 << 20,sessions:sessions,metal:true,ram_mib:ram_mib,storage: :file)
     c.instance_variable_set(:@target,target)
     c
   end
@@ -111,14 +111,29 @@ class PromptSpillTest < Minitest::Test
   def test_file_is_unlinked_and_slots_are_reused
     spill = Citron::SpillFile.new(8)
     assert_empty Dir.glob(File.join(Dir.tmpdir, "citron-#{Process.pid}-*"))
-    a = spill.store('abcdefgh')
-    b = spill.store('12345678')
-    assert_equal ['abcdefgh', '12345678'], [spill.load(a, 8), spill.load(b, 8)]
+    a = spill.store(['abc','defgh'])
+    b = spill.store(['12345678'])
+    assert_equal ['abc','defgh'], spill.load(a,[3,5])
+    assert_equal ['12345678'], spill.load(b,[8])
     spill.release(a)
-    assert_equal a, spill.store('zzzzzzzz')
-    assert_equal 'zzzzzzzz', spill.load(a, 8)
+    assert_equal a, spill.store(['zzzzzzzz'])
+    assert_equal ['zzzzzzzz'], spill.load(a,[8])
   ensure
     spill&.close
+  end
+
+  def test_vulkan_target_and_draft_share_one_checkpoint_slot
+    target = Struct.new(:state_bytes,:snapshot).new(8,[['abcd','efgh'],[9,8,7]])
+    draft = Struct.new(:state_bytes,:snapshot).new(6,[7,19,['ij','klmn']])
+    c = Citron::PromptCache.new(nil,nil,4096,storage: :file)
+    c.instance_variable_set(:@target,target)
+    c.instance_variable_set(:@drafter,draft)
+    c.send(:checkpoint,19)
+    entry = c.instance_variable_get(:@checkpoints).fetch(19)
+    assert_equal 'abcdefghijklmn',c.instance_variable_get(:@spill).instance_variable_get(:@io).pread(14,0)
+    assert_equal [target.snapshot,draft.snapshot],c.send(:saved_state,entry)
+  ensure
+    c&.close
   end
 
   def test_checkpoints_round_trip_through_the_file

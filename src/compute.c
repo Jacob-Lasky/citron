@@ -562,42 +562,34 @@ void *citron_transfer_address(Compute *c,uint64_t offset,uint32_t bytes) {
     return host==UINT32_MAX ? NULL : (char *)c->mapped+host;
 }
 
-// Swap only occupied KV rows, through a bounded range of the host-visible staging buffer.
-int citron_transfer_kv(Compute *c, uint32_t offset, uint32_t scratch, uint32_t chunk, void *data, uint32_t bytes, int upload) {
-    uint32_t host = transfer_offset(c, scratch, chunk);
-    if (host == UINT32_MAX || !chunk || ((chunk | offset | bytes) & 3) ||
-        offset > c->bytes || bytes > c->bytes - offset) return VK_ERROR_INITIALIZATION_FAILED;
-    for (uint32_t pos = 0; pos < bytes;) {
-        uint32_t n = bytes - pos < chunk ? bytes - pos : chunk;
-        char *mapped = (char *)c->mapped + host, *payload = (char *)data + pos;
-        if (upload) memcpy(mapped, payload, n);
-        VkCommandBuffer cmd;
-        VkCommandBufferAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-        VkResult rc = vkAllocateCommandBuffers(c->device, &alloc, &cmd);
-        if (rc != VK_SUCCESS) return rc;
-        VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-        rc = vkBeginCommandBuffer(cmd, &begin);
-        if (rc == VK_SUCCESS) {
-            memory_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                           VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-            VkBufferCopy copy = {upload ? host : offset+pos, upload ? offset+pos : host, n};
-            vkCmdCopyBuffer(cmd, upload ? c->buffer : c->local_buffer, upload ? c->local_buffer : c->buffer, 1, &copy);
-            memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_MEMORY_READ_BIT);
-            rc = vkEndCommandBuffer(cmd);
-        }
-        VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
-        if (rc == VK_SUCCESS) rc = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
-        if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(c->queue);
-        vkFreeCommandBuffers(c->device, c->commands, 1, &cmd);
-        if (rc != VK_SUCCESS) return rc;
-        if (!upload) memcpy(payload, mapped, n);
-        pos += n;
+// Copy one chunk of occupied KV rows between the device and mapped staging.
+int citron_transfer_kv(Compute *c, uint32_t offset, uint32_t scratch, uint32_t n, int upload) {
+    uint32_t host = transfer_offset(c, scratch, n);
+    if (host == UINT32_MAX || !n || ((n | offset) & 3) ||
+        offset > c->bytes || n > c->bytes - offset) return VK_ERROR_INITIALIZATION_FAILED;
+    VkCommandBuffer cmd;
+    VkCommandBufferAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkResult rc = vkAllocateCommandBuffers(c->device, &alloc, &cmd);
+    if (rc != VK_SUCCESS) return rc;
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    rc = vkBeginCommandBuffer(cmd, &begin);
+    if (rc == VK_SUCCESS) {
+        memory_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                       VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkBufferCopy copy = {upload ? host : offset, upload ? offset : host, n};
+        vkCmdCopyBuffer(cmd, upload ? c->buffer : c->local_buffer, upload ? c->local_buffer : c->buffer, 1, &copy);
+        memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_MEMORY_READ_BIT);
+        rc = vkEndCommandBuffer(cmd);
     }
-    return VK_SUCCESS;
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+    if (rc == VK_SUCCESS) rc = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
+    if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(c->queue);
+    vkFreeCommandBuffers(c->device, c->commands, 1, &cmd);
+    return rc;
 }
 
 void citron_input(Compute *c, uint64_t offset, uint32_t bytes) {

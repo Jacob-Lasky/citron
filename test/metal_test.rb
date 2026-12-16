@@ -223,8 +223,12 @@ class MetalGenerationTest < Minitest::Test
     path = ENV['CITRON_METAL_MODEL']
     skip unless path && defined?(MetalDevice)
     require_relative '../lib/citron/prompt_cache'
+    [:file,:ram].each { |storage| check_session_restore(path,storage) }
+  end
+
+  def check_session_restore(path,storage)
     sampling = Sampling.new(temperature:0)
-    cache = PromptCache.new(GGUF.new(path),nil,4096,metal:true,mtp:true,sessions:2)
+    cache = PromptCache.new(GGUF.new(path),nil,4096,metal:true,mtp:true,sessions:2,storage:storage)
     warm = lambda do |key,ids|
       cache.generate(ids,0,sampling:sampling,seed:1,reuse:true,key:key)
       cache.cached_tokens
