@@ -15,7 +15,6 @@ draft = nil
 langfix = false
 looped = nil
 generation_options = {}
-decode_options = {}
 request_defaults = {}
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: citron --model PATH [options] < PROMPT.txt\n       citron --listen [ENDPOINT] --model PATH [options]"
@@ -83,11 +82,11 @@ parser = OptionParser.new do |opts|
 
   if metal
     opts.on('--cpu-threads N', Integer, 'Decode on the CPU with N threads (default one per performance core)') do |v|
-      decode_options[:cpu_threads] = v
+      request_defaults[:cpu_threads] = v
     end
-    opts.on('--gpu-decode', 'Decode on Metal instead of the CPU') { decode_options[:cpu_threads] = false }
+    opts.on('--gpu-decode', 'Decode on Metal instead of the CPU') { request_defaults[:cpu_threads] = false }
     opts.on('--cpu-attention MODE', %w[int8 fp32], 'CPU decoding attention queries: int8 (default) or fp32') do |v|
-      decode_options[:cpu_attention] = v.to_sym
+      request_defaults[:cpu_attention] = v.to_sym
     end
   end
 
@@ -114,14 +113,14 @@ begin
     abort 'Stdin generation options cannot be used with --listen' unless generation_options.empty?
     abort 'draft file not found' if draft && !File.file?(draft)
     require_relative '../lib/citron/server'
-    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options, **decode_options) do |server|
+    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |server|
       %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
     end
   else
     abort 'Server options require --listen' unless server_options.empty?
     require_relative '../lib/citron'
     Citron::Generation.run(model, $stdin.binmode, limit, context_size: context_size, gpu_index: gpu_index,
-                           draft: draft, looped: looped, langfix: langfix, **request_defaults, **generation_options, **decode_options)
+                           draft: draft, looped: looped, langfix: langfix, **request_defaults, **generation_options)
   end
 rescue Interrupt
   exit 130
