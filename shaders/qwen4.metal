@@ -994,15 +994,23 @@ inline void moe_select(device const float *scores, ushort lane, threadgroup uint
     if(!lane) for(short k=0;k<8;k++) probs[k]/=denom;
 }
 
-// IQ weights become exact half values without conversion instructions:
-// OR a small integer into the mantissa of 1024 and subtract 1024. Two
-// 16-bit lanes take nibbles 0 and 2 of a word, then 1 and 3.
-inline half4 nib_lo(uint g) {   // low nibbles of bytes 0..3
-    half2 e0=as_type<half2>((g&0x000F000Fu)|0x64006400u)-half2(1024);
-    half2 e1=as_type<half2>(((g>>8)&0x000F000Fu)|0x64006400u)-half2(1024);
-    return half4(e0.x,e1.x,e0.y,e1.y);
+// Convert four small integers exactly by inserting them into the mantissa
+// of 1024 in binary16. IQ1 uses one nibble per byte. Bias signed IQ2
+// values by 128 so the same trick works for whole bytes.
+template<uint mask, int bias>
+inline half4 moe_unpack(uint g) {
+    half2 even=as_type<half2>((g&mask)|0x64006400u)-half2(1024+bias);
+    half2 odd=as_type<half2>(((g>>8)&mask)|0x64006400u)-half2(1024+bias);
+    return half4(even.x,odd.x,even.y,odd.y);
 }
-inline half4 nib_hi(uint g) { return nib_lo(g>>4); }
+inline float4 iq1_nibbles(uint g) { return float4(moe_unpack<0x000f000fu,0>(g)); }
+inline float4 iq2_bytes(uint g) { return float4(moe_unpack<0x00ff00ffu,128>(g)); }
+
+// The magnitudes are below 128, so adding the low bit after flipping the
+// selected bytes cannot carry into a neighboring byte.
+inline uint2 iq2_signs(uint2 biased, uint2 mask) {
+    return (biased^mask)+(mask&0x01010101u);
+}
 
 // Four gate/up pairs per SIMD group. Reuse the activation columns and
 // their sums across both projections and keep gate in a register.
@@ -1035,13 +1043,15 @@ inline void moe_routed_iq1_s(device const float *w, device float *a, constant ui
             device const uchar *b=(device const uchar *)q;
             uchar nib=(b[2+ib%4]>>(4*(ib/4)))&15;
             device const uchar *run=b+6+11*(ib/2)+5*(ib%2);
-            ulong codes=0;
-            for(short j=0;j<6;j++) codes|=ulong(run[j])<<(8*j);
-            codes>>=4*(ib%2);
+            // Two overlapping unaligned loads cover all 44 bits. The
+            // second pair starts at bit 22, six bits into the second load.
+            uint shift=4*(ib%2);
+            uint lo=as_type<uint>(*(device const packed_uchar4 *)run)>>shift;
+            uint hi=as_type<uint>(*(device const packed_uchar4 *)(run+2))>>(shift+6);
             float s=0;
             for(short l=0;l<4;l++) {
-                uint gv=tab[(codes>>(11*l))&2047];
-                s+=dot(float4(nib_lo(gv)),xr[k][2*l])+dot(float4(nib_hi(gv)),xr[k][2*l+1]);
+                uint gv=tab[((l<2 ? lo : hi)>>(11*(l%2)))&2047];
+                s+=dot(iq1_nibbles(gv),xr[k][2*l])+dot(iq1_nibbles(gv>>4),xr[k][2*l+1]);
             }
             float dl=float(q->d)*float(2*(nib&7)+1);
             float ml=dl*((nib&8) ? -1-IQ1S_DELTA : -1+IQ1S_DELTA);
@@ -1053,20 +1063,68 @@ inline void moe_routed_iq1_s(device const float *w, device float *a, constant ui
     }
 }
 
+// A lane reads 16 weights. Each IQ1_M group of eight has a separate
+// offset. The two 12-bit codes occupy exactly three bytes.
+inline void moe_iq1_m(device const block_iq1_m *block, uint i, thread float4x4 &v) {
+    device const uchar *b=(device const uchar *)block;
+    float d=float(*(device const half *)b)*(2*bits_at(b+2,3*i,3)+1);
+    device const uchar *c=b+8+3*i;
+    uint codes=uint(c[0])|(uint(c[1])<<8)|(uint(c[2])<<16);
+    for(ushort j=0;j<2;j++) {
+        uint h=codes>>(12*j), grid=iq1s_grid_gpu[h&2047];
+        float offset=d*((h&0x800) ? -1-IQ1M_DELTA : -1+IQ1M_DELTA);
+        v[2*j]=d*iq1_nibbles(grid)+offset;
+        v[2*j+1]=d*iq1_nibbles(grid>>4)+offset;
+    }
+}
+
+// IQ2_XXS shares one scale across 32 weights and stores the grid and
+// sign indices separately. IQ2_XS has a scale for each half and packs
+// each grid/sign pair into a single ushort.
+template<int F>
+inline void moe_iq2(device const float *w, uint block, uint i, thread float4x4 &v) {
+    uint2 grids, signs;
+    float d;
+    if(F==F_IQ2_XXS) {
+        device const block_iq2_xxs *b=(device const block_iq2_xxs *)w+block;
+        device const ushort *q=b->qs+4*(i/2);
+        uint g=q[i%2], s=uint(q[2])|(uint(q[3])<<16);
+        d=float(b->d)*(0.5f+float(s>>28))*0.25f;
+        grids=uint2(g&255,g>>8);
+        signs=(uint2(s)>>(uint2(0,7)+14*(i%2)))&127;
+    } else {
+        device const block_iq2_xs *b=(device const block_iq2_xs *)w+block;
+        device const ushort *q=b->qs+2*i;
+        d=float(b->d)*(0.5f+float((b->scales[i/2]>>(4*(i%2)))&15))*0.25f;
+        uint2 codes=uint2(q[0],q[1]);
+        grids=codes&511;
+        signs=codes>>9;
+    }
+    for(ushort j=0;j<2;j++) {
+        uint2 grid=as_type<uint2>(F==F_IQ2_XXS ? iq2xxs_grid[grids[j]] : iq2xs_grid[grids[j]]);
+        uint2 z=iq2_signs(grid^0x80808080u,as_type<uint2>(ksigns64[signs[j]]));
+        v[2*j]=d*iq2_bytes(z.x);
+        v[2*j+1]=d*iq2_bytes(z.y);
+    }
+}
+
 // Reuse each input vector across four rows per SIMD group. Gate and up
 // each supply two rows, while down supplies all four from one matrix.
 template<int F, bool gated>
 inline void moe_four_rows(device const float *w, device const float *up, device const float4 *x,
                           device float *out, uint r, ushort lane) {
     constexpr uint cols=gated ? 2048 : 512;
-    constexpr uint rows=(gated ? 512 : 2048)*(F==F_Q5_K ? 1 : 256);
     float sums[4]={};
     for(uint i=lane;i<cols/16;i+=32) {
         float4x4 input;
         for(ushort j=0;j<4;j++) input[j]=x[i*4+j];
         for(ushort k=0;k<4;k++) {
             float4x4 v;
-            rd<F>(gated && k>=2 ? up : w,r+(gated ? k%2 : k),i,cols,rows,v);
+            device const float *matrix=gated && k>=2 ? up : w;
+            uint row=r+(gated ? k%2 : k), block=row*(cols/256)+i/16;
+            if(F==F_IQ1_M) moe_iq1_m((device const block_iq1_m *)matrix+block,i%16,v);
+            else if(F==F_IQ2_XXS || F==F_IQ2_XS) moe_iq2<F>(matrix,block,i%16,v);
+            else rd<F>(matrix,row,i,cols,gated ? 512 : 2048,v);
             for(ushort j=0;j<4;j++) sums[k]+=dot(v[j],input[j]);
         }
     }
@@ -1140,12 +1198,8 @@ kernel void moe_down_iq2_xxs(MOE_ARGS) {
     uint t=tgp.y;
     if(moe_shared_down(w,a,p,t,tgp.x,sgi,lane)) return;
     uint tg=tgp.x-64, slot=tg/8, r0=(tg%8)*256+sgi*32;
-    tgrid[tid]=as_type<uint2>(iq2xxs_grid[tid]);
-    if(tid<128) {
-        uchar s=ksigns_iq2xs[tid]; uint lo=0, hi=0;
-        for(short j=0;j<4;j++) { lo|=((s>>j)&1)*(0xFFu<<(8*j)); hi|=((s>>(j+4))&1)*(0xFFu<<(8*j)); }
-        tsign[tid]=uint2(lo,hi);
-    }
+    tgrid[tid]=as_type<uint2>(iq2xxs_grid[tid])^0x80808080u;
+    if(tid<128) tsign[tid]=as_type<uint2>(ksigns64[tid]);
     ushort g=lane%16;
     device const float4 *x=(device const float4 *)(a+p[1]+(t*8+slot)*512)+g*8;
     float4 xr[8];
@@ -1160,10 +1214,8 @@ kernel void moe_down_iq2_xxs(MOE_ARGS) {
         uint ag=uint(q[0])|(uint(q[1])<<16), as=uint(q[2])|(uint(q[3])<<16);
         float s=0;
         for(short l=0;l<4;l++) {
-            // Signs flip bytes with (g ^ m) + (m & 1), since magnitudes stay below 128.
-            uint2 gv=tgrid[(ag>>(8*l))&255], m=tsign[(as>>(7*l))&127];
-            uint lo=(gv.x^m.x)+(m.x&0x01010101u), hi=(gv.y^m.y)+(m.y&0x01010101u);
-            s+=dot(float4(as_type<char4>(lo)),xr[2*l])+dot(float4(as_type<char4>(hi)),xr[2*l+1]);
+            uint2 z=iq2_signs(tgrid[(ag>>(8*l))&255],tsign[(as>>(7*l))&127]);
+            s+=dot(iq2_bytes(z.x),xr[2*l])+dot(iq2_bytes(z.y),xr[2*l+1]);
         }
         float acc=float(b->d)*(0.5f+float(as>>28))*0.25f*s;
         for(ushort o=8;o>0;o/=2) acc+=simd_shuffle_xor(acc,o);
