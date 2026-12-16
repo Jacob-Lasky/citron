@@ -307,16 +307,13 @@ static void compile(CPU *d, Command *c, VALUE cmd, void *tmp) {
 
 // If up is supplied, consume both matrices with the same packed input
 // and store just the activated rows in the gate destination.
-static void routed_projection(CPU *d, const Command *c, int id, int nt, const char *up_weights) {
+static void routed_projection(CPU *d, const Command *c, int first, int last, const char *up_weights) {
     const uint32_t *p = c->p;
     int cols = p[3], rows = p[4], nb = cols / 256;
     const char *w = (const char *)(d->w + p[0]);
     const float *x = d->a + p[1];
     float *y = d->a + p[2];
     block_q8_K input[8];
-    // Keep gate, up and SwiGLU on the same four-row boundaries.
-    int groups = rows * 8 / 4;
-    int first = groups * id / nt * 4, last = groups * (id + 1) / nt * 4;
     if (p[7] == 1)
         pack_k(x, input, nb);
     for (int r = first; r < last;) {
@@ -368,7 +365,8 @@ static void projection(CPU *d, const Command *c, int id, int nt) {
     }
     const uint32_t *p = c->p;
     if (p[5] == 8) {
-        routed_projection(d, c, id, nt, NULL);
+        int groups = p[4] * 8 / 4;
+        routed_projection(d, c, groups * id / nt * 4, groups * (id + 1) / nt * 4, NULL);
         return;
     }
     int cols = p[3], rows = p[4], nb = cols / 256;
@@ -517,11 +515,13 @@ static int split_candidate(const Command *c) {
     return cursor == merge[3];
 }
 
-static void branch_input(CPU *d, const Command *gate, int id, int nt) {
+static void branch_input(CPU *d, const Command *gate, int id, int nt, int tail) {
     // split_candidate checked the input, IDs and shape for both projections.
     if (!d->probe && gate->op == gate[1].op &&
         (gate->op == OP_mv_iq1_s || gate->op == OP_mv_iq1_m || gate->op == OP_mv_iq2_xxs)) {
-        routed_projection(d, gate, id, nt, (const char *)(d->w + gate[1].p[0]));
+        int groups = (4096 - tail) / 4;
+        int first = groups * id / nt * 4, last = id == nt ? 4096 : groups * (id + 1) / nt * 4;
+        routed_projection(d, gate, first, last, (const char *)(d->w + gate[1].p[0]));
         return;
     }
     projection(d, gate, id, nt);
@@ -548,7 +548,7 @@ static void shared_workers(CPU *d, int id, int count) {
         while (atomic_load_explicit(&d->routed, memory_order_acquire) < ready)
             pthread_cond_wait(&d->branch, &d->lock);
         pthread_mutex_unlock(&d->lock);
-        branch_input(d, c + SHARED_GATE, id, count);
+        branch_input(d, c + SHARED_GATE, id, count, 0);
         atomic_fetch_add_explicit(&d->shared, 1, memory_order_acq_rel);
         while (atomic_load_explicit(&d->shared, memory_order_acquire) < base + count)
             __asm__ volatile("yield");
@@ -561,16 +561,39 @@ static void shared_workers(CPU *d, int id, int count) {
     }
 }
 
+// With seven routed workers on M4 Pro, gate/up takes about 54, 57 and
+// 74 us for IQ1_S, IQ1_M and IQ2_XXS. The shared expert takes 55 us.
+// Give its worker the last few rows of the eighth expert to fill the gap.
+static int shared_gate_rows(const CPU *d, const Command *gate, int nt) {
+    if (d->schedule != REJOIN || nt != 8 || d->probe || gate->op != gate[1].op)
+        return 0;
+    switch (gate->op) {
+    case OP_mv_iq1_m:
+        return 24;
+    case OP_mv_iq2_xxs:
+        return 128;
+    default:
+        return 0;
+    }
+}
+
 static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned layer) {
     int helpers = d->schedule == HELPERS;
     int routed = helpers ? nt : nt - 1;
+    int tail = shared_gate_rows(d, c + ROUTED_GATE, nt);
     unsigned base = layer * (routed + 1 + helpers);
     if (id == routed) {
-        branch_input(d, c + SHARED_GATE, 0, 1);
+        branch_input(d, c + SHARED_GATE, 0, 1, 0);
         projection(d, c + SHARED_DOWN, 0, 1);
         projection(d, c + SHARED_COEFF, 0, 1);
         if (d->schedule == STATIC)
             return;
+        if (tail) {
+            // Only this worker reads these rows in the down projection.
+            // It needs the selected IDs but no additional barrier.
+            wait_routed(d, base + 1);
+            branch_input(d, c + ROUTED_GATE, id, routed, tail);
+        }
     } else {
         // One publication of selected IDs, then one arrival per routed
         // worker after SwiGLU. The outer barrier joins both branches.
@@ -589,7 +612,7 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
             atomic_store_explicit(&d->routed, base + 1 + helpers, memory_order_release);
         } else
             wait_routed(d, base + 1 + helpers);
-        branch_input(d, c + ROUTED_GATE, id, routed);
+        branch_input(d, c + ROUTED_GATE, id, routed, tail);
     }
     // With eight routed workers each owns a complete expert from gate
     // through down, so no other worker needs to read its activations.

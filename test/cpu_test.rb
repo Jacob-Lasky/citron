@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'digest'
 require 'tempfile'
 require_relative '../lib/citron/metal'
 
@@ -200,7 +201,6 @@ class CPUDeviceTest < Minitest::Test
     path = ENV['CITRON_METAL_MODEL']
     skip 'set CITRON_METAL_MODEL to the first UD-IQ1_S shard' unless path
     require_relative '../lib/citron'
-    require 'digest'
     vocab = Vocab.open(path)
     sampling = Sampling.new(temperature:0,reasoning:'off')
     target = MetalTarget.new(GGUF.new(path),76,1,sampling,cpu_threads:8,mtp:true)
@@ -259,12 +259,18 @@ class CPUDeviceTest < Minitest::Test
     target.step(456)
     target.step(567)
     expected = target.step(678)
+    # Check every logit so an incorrect row split cannot hide behind
+    # an unchanged top candidate.
+    logits = target.instance_variable_get(:@graph).logits*4
+    fingerprint = -> { Digest::SHA256.hexdigest(device.read(logits,MetalGraph::VOCAB*4)) }
+    expected_logits = fingerprint.call
     %w[serial static dynamic rejoin].each do |schedule|
       target.rewind(3,saved)
       device.ffn_schedule = schedule
       target.step(456)
       target.step(567)
       assert_equal expected,target.step(678),schedule
+      assert_equal expected_logits,fingerprint.call,schedule
       assert_operator device.ffn_ns,:>,0
     end
     # Replays must leave the recurrent state, KV cache and predictions intact.
