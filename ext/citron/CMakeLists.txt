@@ -15,14 +15,17 @@ if(APPLE)
     set(GGML_METAL OFF CACHE BOOL "Citron compiles its own Metal kernels")
     set(GGML_OPENMP OFF CACHE BOOL "")
 endif()
+# Image input: build llama.cpp's mtmd library on its own, without video.
+set(LLAMA_BUILD_MTMD ON)
+set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 add_subdirectory("${llama_src}" llama EXCLUDE_FROM_ALL)
 
-add_library(citron_native MODULE bindings.c weights.c vocab.c
+add_library(citron_native MODULE bindings.c weights.c vocab.c vision.c
     "${root}/src/compact.c" "${root}/src/weights.c")
 set_target_properties(citron_native PROPERTIES LINKER_LANGUAGE CXX)
-target_include_directories(citron_native PRIVATE "${root}/src" "${llama_src}/ggml/src"
+target_include_directories(citron_native PRIVATE "${root}/src" "${llama_src}/ggml/src" "${llama_src}/tools/mtmd"
     "${RUBY_HEADER_DIR}" "${RUBY_ARCH_HEADER_DIR}")
-target_link_libraries(citron_native PRIVATE llama ggml)
+target_link_libraries(citron_native PRIVATE mtmd llama ggml)
 if(APPLE)
     target_sources(citron_native PRIVATE metal.m metal_rows.c cpu.c)
     set_source_files_properties(cpu.c PROPERTIES COMPILE_OPTIONS "-mcpu=native")

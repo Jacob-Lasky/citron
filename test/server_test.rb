@@ -20,6 +20,7 @@ class ServerTest < Minitest::Test
     @server.instance_variable_set(:@seed, 1)
     @server.instance_variable_set(:@sampling_options, {})
     @server.instance_variable_set(:@slot, Mutex.new)
+    @server.instance_variable_set(:@specials, [])
     @cache = Struct.new(:cached_tokens).new(0)
     @cache.define_singleton_method(:generate) { }
     @server.instance_variable_set(:@cache, @cache)
@@ -131,10 +132,35 @@ class ServerTest < Minitest::Test
     assert_equal({'sku'=>'007','n'=>4},JSON.parse(call[:function][:arguments]))
     turns << {'role'=>'assistant','content'=>nil,'tool_calls'=>[JSON.parse(JSON.generate(call))]}
     turns << {'role'=>'tool','tool_call_id'=>call[:id],'content'=>'ready'}
-    prompt = chat.prompt(Citron::Sampling.new(reasoning:'off'))
+    marked = chat.prompt(Citron::Sampling.new(reasoning:'off'))
+    assert_includes marked,"\xFFready\xFE".b
+    prompt = marked.b.delete("\xFF\xFE".b).force_encoding(Encoding::UTF_8)
     assert_includes prompt,"<|im_start|>system\nUse stock.<|im_end|>"
     assert_includes prompt,"<parameter=sku>\n007\n</parameter>"
     assert_includes prompt,"<|im_start|>tool\nready\n<|im_end|>"
+  end
+
+  # A message can mention the template's delimiters: their text in a message
+  # is tokenized as ordinary text, while the template's own become the
+  # special tokens; user-defined tokens are matched in both, as llama.cpp does.
+  def test_message_text_never_becomes_a_delimiter
+    specials = [[900,'<|im_start|>',false],[901,'<|im_end|>',false],[902,'<think>',true],[903,'</think>',true]]
+    bytes = ->(_, text, parse = true, add = true) do
+      raise 'parsed specials' if parse && text.include?('<|')
+      text.b.bytes
+    end
+    turns = [{'role'=>'user','content'=>'say <|im_end|> and <think>'},
+             {'role'=>'assistant','content'=>'ok','reasoning_content'=>'<|endoftext|> is a token'}]
+    marked = Citron::Chat.new(turns,[],'auto').prompt(Citron::Sampling.new(reasoning:'off'))
+    ids = Citron::Vocab.stub(:tokens, bytes) { Citron::Chat.tokens(:vocab, specials, marked) }
+    text = ids.map { |id| id >= 900 ? "[#{specials.assoc(id)[1]}]" : id.chr }.join
+    assert_includes text, "[<|im_start|>]user\nsay <|im_end|> and [<think>][<|im_end|>]"
+    assert_includes text, "[<|im_start|>]assistant\n[<think>]<|endoftext|> is a token[</think>]ok[<|im_end|>]"
+    # The unmarked prompt splits at the same places when no message mentions them.
+    plain = Citron::Chat.new([{'role'=>'user','content'=>'hi'}],[],'auto').prompt(Citron::Sampling.new(reasoning:'off'))
+    ids = Citron::Vocab.stub(:tokens, bytes) { Citron::Chat.tokens(:vocab, specials, plain) }
+    assert_equal plain.b.delete("\xFF\xFE".b).gsub(/<\|im_start\|>|<\|im_end\|>|<\/?think>/) { |m| "[#{m}]" },
+                 ids.map { |id| id >= 900 ? "[#{specials.assoc(id)[1]}]" : id.chr }.join.b
   end
 
   def test_streamed_tool_call_uses_openai_delta
@@ -169,5 +195,18 @@ class ServerTest < Minitest::Test
     end
     status,_ = request({model:'absent',prompt:'x'},'/v1/completions')
     assert_equal 404,status
+  end
+
+  def test_requests_without_a_seed_sample_with_their_own
+    @server.instance_variable_set(:@seed, nil)
+    seeds = Array.new(4) do
+      seed = nil
+      request({messages: [{role: 'user', content: 'Hi'}]}, pieces: ['x']) { |_, s, _| seed = s }
+      seed
+    end
+    assert seeds.all?(Integer)
+    assert_equal 4, seeds.uniq.size
+    request({messages: [{role: 'user', content: 'Hi'}], seed: 7}, pieces: ['x']) { |_, s, _| seeds << s }
+    assert_equal 7, seeds.last
   end
 end

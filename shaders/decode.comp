@@ -142,9 +142,14 @@ void delta_prepare() {
         put(p.c+row,sigmoid(readf(p.c+row)));
     }
 }
-// Apply text RoPE to the rotary prefix after per-head RMS normalization.
+// Apply RoPE to the rotary prefix after per-head RMS normalization. Qwen4
+// reads a (t, h, w) position per token: interleaved multimodal RoPE takes
+// rotary pair k's angle from component k%3. Text has t == h == w.
 void rope_norm() {
-    uint dim=p.e, base=p.a+row*p.d, pos=w[p.g], rot=p.f;
+#ifdef QWEN4
+    uvec3 rp=uvec3(w[p.g],w[p.g+1],w[p.g+2]);
+#endif
+    uint dim=p.e, base=p.a+row*p.d, rot=p.f;
     float ss=0;
     for(uint t=lane;t<dim;t+=64) { float x=readf(base+t); ss+=x*x; }
     float inv=inversesqrt(sum64(ss)/float(dim)+uintBitsToFloat(p.h));
@@ -152,7 +157,11 @@ void rope_norm() {
         float x=readf(base+t)*readf(p.b+t)*inv;
         if(t<rot) {
             uint pair=t%(rot/2), other= t<rot/2 ? t+rot/2 : t-rot/2;
-            float theta=float(pos)*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
+#ifdef QWEN4
+            float theta=float(rp[pair%3])*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
+#else
+            float theta=float(w[p.g])*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
+#endif
             float y=readf(base+other)*readf(p.b+other)*inv;
             x=x*cos(theta)+(t<rot/2 ? -y : y)*sin(theta);
         }

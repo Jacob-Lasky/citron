@@ -5,7 +5,7 @@
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 23
+#define EXTRA_COMMANDS 26  /* modes 2..27, including wide prompt tails */
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 
@@ -156,41 +156,54 @@ fail:
     return rc;
 }
 
-/* Match the board rather than just the Navi 31 PCI ID shared by several models. */
+/* Citron's matrix kernels are written for the RDNA3 fragment layout (RDNA4
+ * lays fragments out differently, #5). Product names identify RDNA3 under any
+ * driver; RADV also names the chip (NAVI3x, or GFX11xx for integrated GPUs). */
+static int rdna3(const VkPhysicalDeviceProperties *props) {
+    static const char *const names[] = {"RX 7", "PRO W7", "NAVI3", "GFX11"};
+    if (props->vendorID != 0x1002) return 0;
+    for (size_t i = 0; i < sizeof(names)/sizeof(*names); ++i)
+        if (strstr(props->deviceName, names[i])) return 1;
+    return 0;
+}
+
+/* The GPU at index, or else the most preferred RDNA3 Radeon: an RX 7900 XTX
+ * (the target), then another discrete GPU, then an integrated one. */
 static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu,
                            VkPhysicalDeviceProperties *props, char *error) {
-    VkResult rc;
-    do {
-        uint32_t count = 0;
-        rc = vkEnumeratePhysicalDevices(instance, &count, NULL);
-        if (rc != VK_SUCCESS) return rc;
-        if (!count) break;
-        VkPhysicalDevice *devices = calloc(count, sizeof(*devices));
-        if (!devices) return VK_ERROR_OUT_OF_HOST_MEMORY;
-        rc = vkEnumeratePhysicalDevices(instance, &count, devices);
-        if (rc == VK_SUCCESS) {
-            for (uint32_t i = 0; i < count; ++i) {
-                if (index >= 0 && i != (uint32_t)index) continue;
-                vkGetPhysicalDeviceProperties(devices[i], props);
-                if (props->vendorID == 0x1002 && strstr(props->deviceName, "7900 XTX")) {
-                    *gpu = devices[i];
-                    free(devices);
-                    return VK_SUCCESS;
-                }
-                if (index >= 0) {
-                    snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
-                             "Vulkan GPU %d is %s. Citron requires a Radeon RX 7900 XTX.", index, props->deviceName);
-                }
-            }
-        }
-        free(devices);
-    } while (rc == VK_INCOMPLETE);
+    uint32_t count = 0;
+    VkResult rc = vkEnumeratePhysicalDevices(instance, &count, NULL);
     if (rc != VK_SUCCESS) return rc;
+    VkPhysicalDevice *devices = calloc(count ? count : 1, sizeof(*devices));
+    if (!devices) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    rc = vkEnumeratePhysicalDevices(instance, &count, devices);
+    if (rc != VK_SUCCESS && rc != VK_INCOMPLETE) { free(devices); return rc; }
+    int best = -1, best_rank = 3;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (index >= 0 && i != (uint32_t)index) continue;
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(devices[i], &p);
+        if (!rdna3(&p)) {
+            if (index >= 0)
+                snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
+                         "Vulkan GPU %u is %s. Citron requires an RDNA3 Radeon.", i, p.deviceName);
+            continue;
+        }
+        int rank = strstr(p.deviceName, "7900 XTX") ? 0 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : 2;
+        if (rank < best_rank) { best = (int)i; best_rank = rank; *props = p; }
+    }
+    if (best >= 0) {
+        *gpu = devices[best];
+        error[0] = 0;
+        free(devices);
+        return VK_SUCCESS;
+    }
+    free(devices);
     if (!error[0]) {
         if (index >= 0)
             snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "Vulkan GPU index %d was not found", index);
         else
-            strcpy(error, "No Radeon RX 7900 XTX is visible to Vulkan");
+            strcpy(error, "No RDNA3 Radeon is visible to Vulkan");
     }
     return VK_ERROR_INITIALIZATION_FAILED;
 }

@@ -37,6 +37,20 @@ class PromptCacheTest < Minitest::Test
     @sampling = Citron::Sampling.new
   end
 
+  def test_wide_prefill_uses_expert_geometry_not_display_name
+    meta = {'general.file_type'=>23, 'general.name'=>'Bf16', 'qwen4exp.embedding_length'=>2048,
+            'qwen4exp.expert_feed_forward_length'=>512, 'qwen4exp.expert_count'=>256, 'qwen4exp.expert_used_count'=>8}
+    tensor = Struct.new(:type)
+    model = Struct.new(:metadata,:tensors).new(meta, {'blk.0.ffn_gate_exps.weight'=>tensor.new('IQ2_XXS'),
+                                                     'blk.0.ffn_down_exps.weight'=>tensor.new('IQ3_S')})
+    assert_equal 768, Citron::Qwen4.prefill_batch(32767,model:model)
+    assert_equal 4096, Citron::Qwen4.prefill_batch(32768,model:model)
+    assert_equal 4096, Citron::Qwen4.prefill_batch(262144,model:model,verifier:true)
+    assert_equal 128, Citron::Qwen4.prefill_batch(65536,model:model,looped:true)
+    meta['qwen4exp.expert_count'] = 128
+    assert_equal 512, Citron::Qwen4.prefill_batch(65536,model:model,verifier:true)
+  end
+
   def with_cache(sessions: 4, ram_mib: 8192)
     cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
     open = ->(*, **, &ready) { ready.call(Target.new) }
@@ -48,6 +62,19 @@ class PromptCacheTest < Minitest::Test
   def warm(cache, ids, key=nil, reuse:true)
     cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key)
     cache.cached_tokens
+  end
+
+  def test_wide_cached_graph_keeps_large_tails_after_a_short_first_request
+    [31,511,1025,3969].each do |tokens|
+      modes = Citron::Qwen4PromptGraph.tail_modes(4096,tokens)
+      widths, slots = modes.transpose
+      assert_equal widths.uniq.sort.reverse, widths
+      assert_includes widths, 3968
+      assert_includes widths, 1024
+      assert_includes widths, 256
+      assert_equal slots.uniq, slots
+      assert_empty slots & [Citron::Compute::SAVE_STATE,Citron::Compute::LOAD_STATE]
+    end
   end
 
   def test_four_sessions_restore_exact_rows_and_evict_the_least_recently_used

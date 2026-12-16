@@ -144,6 +144,7 @@ module Citron
         warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start, ids.size, batch, capacity]
         pos = generated = 0
         full_times = Hash.new(0.0) if ENV['CITRON_PROFILE_PROMPT'] == 'full'
+        rope = RotaryPositions.new
         widths = [[batch,1]] + graphs.first.tail_modes
         prompt_start = clock
         prefill_seconds = prompt_eval_seconds = nil
@@ -154,6 +155,7 @@ module Citron
             active[0...-1].each do |g,_,arena|
               arena[g.position*4,positions.bytesize] = positions
             end
+            Qwen4Embedding.write_rope(active[0...-1],rope.append(ids.slice(pos,width)))
             Compute.check(Compute.run_chain(chain,active.size-1,mode))
             collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
             pos += width
@@ -175,6 +177,7 @@ module Citron
           active.each do |g,_,arena|
             arena[g.position*4,4] = position
           end
+          Qwen4Embedding.write_rope(active,rope.append([id]))
           pos += 1
           graphs.last.write_langfix_phase(active.last.last,phase,[id]) if phase && pos >= ids.size
           if history && pos >= ids.size

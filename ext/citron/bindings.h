@@ -11,6 +11,8 @@ void *citron_buffer_output(VALUE value, size_t bytes);
 void citron_init_compute(VALUE citron);
 void citron_init_weights(VALUE citron);
 void citron_init_vocab(VALUE citron);
+void citron_init_vision(VALUE citron);
+const struct llama_model *citron_vocab_model(VALUE vocab);
 #ifdef __APPLE__
 void citron_init_cpu(VALUE citron);
 void citron_pack_weights(char *base, size_t bytes, VALUE list);

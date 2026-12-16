@@ -27,6 +27,7 @@ module Citron
       @quantized = {}
       @weights = @owner&.weights || {}
       @dispatches = []
+      @placement_schedules = []
       @zero = []
       @kv_layout = []
       @checkpoints = {}
@@ -257,6 +258,9 @@ module Citron
     def extra_transfer_ranges = []
     def attention_shader = 'attention_tile'
     def attention_selection(_x) = [0, @position, @capacity]
+    # The words a rotary op reads its position from: the slot, unless a model
+    # gives rotary positions of their own.
+    def rope_position = @position
 
     def bits(x) = [x].pack('e').unpack1('L<')
 
@@ -368,7 +372,7 @@ module Citron
       qrot, krot = [[qg, 2*dim, heads, 'q'], [k, dim, kvheads, 'k']].map do |vec, stride, n, name|
         y = alloc(dim * n)
         record(0, n, 5, vec, weight("attn_#{name}_norm.weight").first, y, stride, dim,
-               meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')))
+               meta('rope.dimension_count'), rope_position, @eps, bits(meta('rope.freq_base')))
         y
       end
       blocks = kvheads * dim / 32

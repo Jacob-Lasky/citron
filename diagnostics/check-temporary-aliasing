@@ -1,0 +1,37 @@
+#!/usr/bin/env ruby
+# Builds the completion and verifier graph groups on the CPU (no GPU needed)
+# and reports pairs of temporaries that are live at the same time in a
+# sequence that runs (the generic ops, the fused decode sequence, prompt
+# schedules, short tails, verification widths) yet share memory.
+require_relative '../lib/citron/qwen4_verifier'
+require 'optparse'
+
+batches = [8, 64, 128, 256, 512, 768, 1024]
+capacity = 8192
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [--batches 64,768] [--context N] MODEL.gguf"
+  opts.on('--batches LIST', Array, 'Prompt batch widths') { |list| batches = list.map { |n| Integer(n) } }
+  opts.on('--context N', Integer, 'Context size (default 8192)') { |n| capacity = n }
+end
+parser.parse!
+abort parser.to_s unless ARGV.size == 1
+model = Citron::GGUF.new(ARGV.first)
+layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
+Citron::Graph.check_temporaries = true
+options = {prompt_tokens: 4096, prompt_cache_layer: layers-1}
+failed = false
+batches.each do |batch|
+  {'completion' => Citron::Qwen4CompletionGraph, 'verifier' => Citron::Qwen4VerifierGraph}.each do |kind, graph|
+    next if kind == 'verifier' && batch < 8
+    extra = kind == 'verifier' ? {taps: []} : {}
+    groups = graph.groups(model, 0...layers, capacity, batch, **extra, **options)
+    conflicts = groups.each_with_index.flat_map { |g, i| g.temporary_conflicts.to_a.map { |c| [i, *c] } }
+    by_schedule = conflicts.group_by { |c| c[1] }.transform_values(&:size)
+    mib = groups.sum(&:arena_bytes) / 1024.0**2
+    puts format('batch %4d %-10s %4d conflicts %-30s arenas %.1f MiB', batch, kind, conflicts.size,
+                by_schedule.empty? ? '' : "(schedule #{by_schedule.map { |s, n| "#{s}: #{n}" }.join(', ')})", mib)
+    conflicts.first(2).each { |group, schedule, a, b| puts "    group #{group} schedule #{schedule}: #{a} and #{b}" }
+    failed ||= !conflicts.empty?
+  end
+end
+exit(failed ? 1 : 0)

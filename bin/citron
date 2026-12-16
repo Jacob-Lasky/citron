@@ -40,7 +40,7 @@ parser = OptionParser.new do |opts|
   if metal
     opts.on('--mtp', 'Use the embedded drafter on Metal or CPU (one proposal)') { request_defaults[:mtp] = true }
   else
-    opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: first RX 7900 XTX)') do |index|
+    opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)') do |index|
       raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
       gpu_index = index
     end
@@ -51,7 +51,7 @@ parser = OptionParser.new do |opts|
   opts.separator ''
   opts.separator 'Generation settings (request defaults with --listen)'
   opts.on('--max-output-tokens N', Integer, 'Output token cap (default remaining context)') { |n| limit = n }
-  opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft)') { |v| request_defaults[:seed] = v }
+  opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft; random per request with --listen)') { |v| request_defaults[:seed] = v }
   opts.on('--reasoning LEVEL', Citron::Sampling::EFFORTS, "Qwen4 effort: off, low, high, xhigh (default #{Citron::Sampling::DEFAULT_EFFORT})") { |v| request_defaults[:reasoning] = v }
   opts.on('--temperature N', Float, 'Sampling temperature (default 1.0, or 0.7 with reasoning off; 0 for greedy)') { |v| request_defaults[:temperature] = v }
   opts.on('--reasoning-temperature N', Float, 'Temperature during reasoning (defaults to --temperature)') { |v| request_defaults[:reasoning_temperature] = v }
@@ -71,6 +71,11 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end
+  opts.on('--model-id NAME', 'Model ID reported by the API (default: the GGUF general.name)') { |v| server_options[:model_id] = v }
+  opts.on('--mmproj FILE', 'Accept images, encoded with this vision projector GGUF (default off)') do |file|
+    raise OptionParser::InvalidArgument, 'mmproj file not found' unless File.file?(file)
+    server_options[:mmproj] = file
+  end unless metal
 
   if metal
     opts.on('--cpu-threads N', Integer, 'Decode on the CPU with N threads (default one per performance core)') do |v|

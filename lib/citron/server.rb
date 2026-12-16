@@ -101,12 +101,13 @@ module Citron
       app&.close
     end
 
-    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: nil, cache_ram: nil, mtp: false, cpu_threads: nil, cpu_attention: nil,
-                   reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
+    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: nil, cache_ram: nil,
+                   mmproj: nil, model_id: nil, mtp: false, cpu_threads: nil, cpu_attention: nil,
+                   reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
       if defined?(MetalDevice)
         raise ArgumentError, 'Metal context must be 1..262144' unless context_size.between?(1,262144)
         raise ArgumentError, 'Metal supports one active session' if cache_sessions && cache_sessions!=1
-        raise ArgumentError, 'Metal supports the standard target only' if draft || looped || langfix || gpu_index
+        raise ArgumentError, 'Metal supports the standard target only' if draft || looped || langfix || gpu_index || mmproj
         cache_sessions = 1
       elsif mtp
         raise ArgumentError, "MTP requires Metal"
@@ -117,13 +118,16 @@ module Citron
       @model = GGUF.new(path)
       @capacity = context_size
       Generation.validate_model(@model, @capacity)
-      @name = @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
+      @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
       @draft, @gpu_index = draft, gpu_index
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
+      # Longest first, the order in which llama.cpp matches them.
+      @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
+      @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,
-                               sessions:cache_sessions || 4,ram_mib:cache_ram || 8192,metal:defined?(MetalDevice),mtp:mtp,
+                               sessions:cache_sessions || 4,ram_mib:cache_ram || 8192,images:@images,metal:defined?(MetalDevice),mtp:mtp,
                                cpu_threads:cpu_threads,cpu_attention:Generation.cpu_attention(cpu_threads,cpu_attention))
       @slot = Mutex.new
       @created = Time.now.to_i
@@ -131,6 +135,7 @@ module Citron
 
     def close
       @cache.close
+      @images&.close
       Vocab.close(@vocab)
     end
 
@@ -183,7 +188,7 @@ module Citron
        modalities: {vision: false, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
-       default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed,
+       default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed || -1,
          n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
          presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
@@ -225,7 +230,8 @@ module Citron
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
-      ids = Vocab.tokens(@vocab, text)
+      ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
+      ids = with_images(ids, conversation.images) if chat
       room = @capacity - ids.length
       raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
@@ -233,7 +239,8 @@ module Citron
       limit = room if limit == -1 && !data.key?('max_completion_tokens')
       raise ArgumentError, 'expected a positive integer token limit' unless pre_encode || (limit.is_a?(Integer) && limit.positive?)
       limit = [room, limit].min
-      seed = data.fetch('seed', @seed)
+      # Without --seed or a seed in the request, each request samples with its own.
+      seed = data.fetch('seed') { @seed || SecureRandom.random_number(1 << 31) }
       raise ArgumentError, 'seed must be an integer' unless seed.is_a?(Integer)
       stops = data['stop'] || []
       stops = [stops] if stops.is_a?(String)
@@ -311,6 +318,15 @@ module Citron
       message[:content] = nil if message[:tool_calls] && message[:content].empty?
       choice = chat ? {message: message} : {text: message[:content]}
       res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))
+    end
+
+    # Each <|image_pad|> of an image part becomes that image's tokens.
+    def with_images(ids, images)
+      return ids if images.empty?
+      raise ArgumentError, 'images need a server started with --mmproj' unless @images
+      raise ArgumentError, 'image markers do not match the images' unless ids.count(Images::TOKEN) == images.size
+      expanded = images.map { |bytes| @images.ids(bytes) }
+      ids.flat_map { |id| id == Images::TOKEN ? expanded.shift : id }
     end
 
     def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)

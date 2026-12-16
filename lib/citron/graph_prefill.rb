@@ -48,7 +48,11 @@ module Citron
     def prompt_operations = @dispatches
 
     def build_prompt_schedule
-      ops = prompt_operations.each
+      sequence = prompt_operations
+      # Fused sequences (short tails, verification rows) order their operands
+      # differently from the generic ops, which placement also has to respect.
+      @placement_schedules << ["prompt #{@batch}#{' verify' if @saving_prefix}", sequence] unless sequence.equal?(@dispatches)
+      ops = sequence.each
       prepare_prompt_workspace
       @words = (@words + 15) & ~15
       @prompt_base = @words
@@ -191,20 +195,76 @@ module Citron
 
     def temporary_operands(_kernel, args) = args
 
-    def pack_temporaries(spans, base)
+    # Sequences that run in place of the generic ops, besides the prompt
+    # schedules (such as a fused decode sequence), as [label, ops].
+    def extra_placement_schedules = []
+
+    # When set, placement records pairs of temporaries that are live at the
+    # same time in a sequence that runs yet share memory (see
+    # diagnostics/check-temporary-aliasing).
+    class << self
+      attr_accessor :check_temporaries
+    end
+    public attr_reader :temporary_conflicts
+
+    # Where each temporary is first and last used in OPS, an op sequence
+    # (generic or fused; :direct entries carry packed verification rows).
+    def lifetimes(ops, owner)
+      spans = {}
+      ops.each_with_index do |(kernel, _, args), index|
+        words = kernel == :direct ? args[1].unpack('L*') : temporary_operands(kernel,args)
+        words.each do |word|
+          if (base_addr = owner.call(word))
+            (spans[base_addr] ||= [index,index])[1] = index
+          end
+        end
+        next if kernel == :direct
+        if @matrix_partials.key?(args[3])
+          combined = @matrix_partials.fetch(args[3]).last
+          spans[combined] = [index,index+1] if @temporary.key?(combined)
+        end
+      end
+      # Inputs are populated before replay and the caller reads the result afterwards.
+      spans.fetch(@input)[0] = 0 if spans.key?(@input)
+      spans.fetch(@output)[1] = ops.size if spans.key?(@output)
+      spans
+    end
+
+    # Pairs of temporaries live at the same time in one of SCHEDULES (label and
+    # lifetimes) whose placed words overlap.
+    def placement_conflicts(schedules, locations)
+      schedules.flat_map do |schedule, spans|
+        live = spans.select { |addr,_| locations.key?(addr) }.sort_by { |_,r| r.first }
+        live.each_with_index.flat_map do |(a,(first,last)), i|
+          live[i+1..].take_while { |_,(f,_)| f <= last }.filter_map do |b,_|
+            x, y = locations.fetch(a), locations.fetch(b)
+            next unless x < y + @temporary.fetch(b) && y < x + @temporary.fetch(a)
+            [schedule, a, b]
+          end
+        end
+      end
+    end
+
+    # First fit in the order temporaries begin in SPANS (generic lifetimes):
+    # two temporaries share memory only if their lifetimes are disjoint there
+    # and in each of OTHERS, the lifetimes in the sequences that run instead.
+    # Without OTHERS, this is the interval packing of the generic lifetimes.
+    def pack_temporaries(spans, base, others = [])
       locations = {}
       stop = base
-      active = []
+      placed = []
+      overlap = ->(x, y) { x && y && x.first <= y.last && y.first <= x.last }
       spans.sort_by { |_,r| r.first }.each do |addr,(first,last)|
-        active.reject! { |x| x[2] < first }
-        start = base
         size = @temporary.fetch(addr)
-        active.each do |used, length, _|
+        live = placed.select do |_,_,other|
+          spans.fetch(other).last >= first || others.any? { |o| overlap.(o[addr], o[other]) }
+        end
+        start = base
+        live.sort_by(&:first).each do |used, length, _|
           break if start+size <= used
           start = [start,used+length].max
         end
-        active << [start,size,last]
-        active.sort_by!(&:first)
+        placed << [start,size,addr]
         locations[addr] = start
         stop = [stop,start+size].max
       end
@@ -218,29 +278,17 @@ module Citron
         next unless word >= TEMP_BASE && word < @next_temporary
         addrs.fetch(ends.bsearch_index { |e| word < e })
       end
-      spans = {}
-      @dispatches.each_with_index do |(kernel, _, args), index|
-        temporary_operands(kernel,args).each do |arg|
-          if (base_addr = owner.call(arg))
-            (spans[base_addr] ||= [index,index])[1] = index
-          end
-        end
-        if @matrix_partials.key?(args[3])
-          combined = @matrix_partials.fetch(args[3]).last
-          spans[combined] = [index,index+1] if @temporary.key?(combined)
-        end
-      end
-      # Inputs are populated before replay and the caller reads the result afterwards.
-      spans.fetch(@input)[0] = 0 if spans.key?(@input)
-      spans.fetch(@output)[1] = @dispatches.size if spans.key?(@output)
+      spans = lifetimes(@dispatches, owner)
+      others = (@placement_schedules + extra_placement_schedules).map { |label, ops| [label, lifetimes(ops, owner)] }
       locations = {}
       pinned_temporaries.uniq.each do |addr|
         locations[addr] = reserve(@temporary.fetch(addr)) if @temporary.key?(addr)
       end
       base = @words
       movable = spans.reject { |addr,_| locations.key?(addr) }
-      placements,stop = pack_temporaries(movable,base)
+      placements,stop = pack_temporaries(movable,base,others.map(&:last))
       locations.merge!(placements)
+      @temporary_conflicts = placement_conflicts([['generic', spans], *others], locations) if Graph.check_temporaries
       @words = stop
       resolve = lambda do |word|
         addr = owner.call(word)

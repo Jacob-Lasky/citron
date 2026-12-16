@@ -1,11 +1,22 @@
+require 'base64'
 require 'json'
 require 'securerandom'
 require_relative 'sampling'
 
 module Citron
-  # Text turns and function calls in the Qwen4 GGUF chat template.
+  # Text turns, images and function calls in the Qwen4 GGUF chat template.
   class Chat
+    IMAGE = '<|vision_start|><|image_pad|><|vision_end|>'
+
+    # Message text is marked in the rendered prompt with bytes that valid UTF-8
+    # never contains, so that the tokens of its text are never read as the
+    # template's delimiters (see Chat.tokens).
+    OPEN = "\xFF".b.freeze
+    CLOSE = "\xFE".b.freeze
     attr_reader :tools
+
+    # The bytes of each image in the last prompt, in order of appearance.
+    attr_reader :images
 
     def initialize(messages, tools, choice)
       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
@@ -27,24 +38,30 @@ module Citron
       unless @tools.empty?
         header << "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
         header << "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
-        @tools.each { |tool| header << "#{checked(JSON.generate(tool))}\n" }
+        @tools.each { |tool| header << "#{plain(JSON.generate(tool))}\n" }
         header << "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
         header << "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
       end
+      @images = []
       turns = @messages.map do |msg|
         raise ArgumentError, 'invalid chat message' unless msg.is_a?(Hash) && %w[system developer user assistant tool].include?(msg['role'])
         role = msg['role'] == 'developer' ? 'system' : msg['role']
         content = msg['content']
         if content.is_a?(Array)
           content = content.map do |part|
-            raise ArgumentError, 'expected a text content part' unless part.is_a?(Hash) && part['type'] == 'text'
-            checked(part['text'])
+            raise ArgumentError, 'expected a text or image content part' unless part.is_a?(Hash) && %w[text image_url].include?(part['type'])
+            next plain(part['text']) if part['type'] == 'text'
+            @images << image_bytes(part['image_url'])
+            IMAGE
           end.join
         end
         content = '' if content.nil? && role == 'assistant' && msg['tool_calls'].is_a?(Array)
-        content = checked(content)
+        unless msg['content'].is_a?(Array)
+          checked(content)
+          content = plain(role == 'assistant' ? content.strip : content)
+        end
         if role == 'assistant'
-          content = "<think>#{checked(msg.fetch('reasoning_content','')).strip}</think>#{content.strip}"
+          content = "<think>#{plain(checked(msg.fetch('reasoning_content','')).strip)}</think>#{content}"
           calls = msg.fetch('tool_calls', [])
           raise ArgumentError, 'tool_calls must be an array' unless calls.is_a?(Array)
           calls.each { |call| content << render_call(call) }
@@ -54,6 +71,61 @@ module Citron
         "<|im_start|>#{role}\n#{content}<|im_end|>\n"
       end
       sampling.format_prompt(header + "<|im_end|>\n" + turns.join)
+    end
+
+    # The tokens of a prompt rendered by #prompt. As llama.cpp does, the text of
+    # special tokens (SPECIALS, from Vocab.specials) is matched first, longest
+    # first, and the text between them is tokenized as ordinary text. Within
+    # message text only user-defined tokens are matched, as llama.cpp does when
+    # not parsing special tokens, so that a message can mention <|im_end|>
+    # without ending itself. Without such mentions, the tokens are those of the
+    # unmarked prompt tokenized whole.
+    def self.tokens(vocab, specials, marked)
+      text = +''.b
+      spans = []
+      position = 0
+      while (open = marked.index(OPEN, position))
+        close = marked.index(CLOSE, open + 1) or raise ArgumentError, 'unterminated message text'
+        text << marked.byteslice(position, open - position)
+        spans << [text.bytesize, text.bytesize + close - open - 1]
+        text << marked.byteslice(open + 1, close - open - 1)
+        position = close + 1
+      end
+      text << marked.byteslice(position, marked.bytesize - position)
+      inside = ->(from, to) do
+        i = spans.bsearch_index { |_, finish| finish > from }
+        i && spans[i][0] < to
+      end
+      pieces = [[0, text.bytesize]]
+      specials.each do |id, special, user_defined|
+        needle = special.b
+        next if needle.empty? || !text.include?(needle)
+        pieces = pieces.flat_map do |piece|
+          next [piece] if piece.is_a?(Integer)
+          from, to = piece
+          out = []
+          search = from
+          while (match = text.index(needle, search)) && match + needle.bytesize <= to
+            unless user_defined || !inside.(match, match + needle.bytesize)
+              search = match + 1
+              next
+            end
+            out << [from, match] if match > from
+            out << id
+            from = search = match + needle.bytesize
+          end
+          out << [from, to] if to > from
+          out
+        end
+      end
+      ids = Vocab.tokens(vocab, 'a', true, true)
+      bare = Vocab.tokens(vocab, 'a', false, false)
+      cut = ids.each_cons(bare.size).find_index(bare) || 0
+      head, tail = ids.first(cut), ids.drop(cut + bare.size)
+      head + pieces.flat_map do |piece|
+        next [piece] if piece.is_a?(Integer)
+        Vocab.tokens(vocab, text.byteslice(piece[0], piece[1] - piece[0]).force_encoding(Encoding::UTF_8), false, false)
+      end + tail
     end
 
     def parse_call(text)
@@ -85,8 +157,22 @@ module Citron
 
     def checked(text)
       raise ArgumentError, 'expected text message content' unless text.is_a?(String)
-      raise ArgumentError, 'message contains a reserved turn delimiter' if text.match?(/<\|(?:im_start|im_end|endoftext)\|>/)
       text
+    end
+
+    # Text from a message, marked for Chat.tokens.
+    def plain(text)
+      text = checked(text).dup.force_encoding(Encoding::UTF_8)
+      text = text.scrub unless text.valid_encoding?
+      text.empty? ? text.b : OPEN + text.b + CLOSE
+    end
+
+    # Images arrive inline as data URLs: the server fetches nothing.
+    def image_bytes(image)
+      url = image.is_a?(Hash) ? image['url'] : image
+      match = %r{\Adata:image/[\w.+-]+;base64,(.*)\z}m.match(url.to_s)
+      raise ArgumentError, 'expected an image as a base64 data URL' unless match
+      Base64.decode64(match[1])
     end
 
     def render_call(call)
@@ -95,10 +181,10 @@ module Citron
       args = f['arguments']
       args = JSON.parse(args) if args.is_a?(String)
       raise ArgumentError, 'function arguments must be a JSON object' unless args.is_a?(Hash)
-      result = "<tool_call>\n<function=#{f['name']}>\n"
+      result = "<tool_call>\n<function=#{plain(f['name'])}>\n"
       args.each do |key,value|
         raise ArgumentError, 'invalid parameter name' unless identifier?(key)
-        result << "<parameter=#{key}>\n#{checked(value.is_a?(String) ? value : JSON.generate(value))}\n</parameter>\n"
+        result << "<parameter=#{plain(key)}>\n#{plain(checked(value.is_a?(String) ? value : JSON.generate(value)))}\n</parameter>\n"
       end
       result + "</function>\n</tool_call>"
     end
