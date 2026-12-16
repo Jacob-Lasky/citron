@@ -132,25 +132,8 @@ static VALUE write_arena(VALUE self, VALUE offset, VALUE data) {
 // Copy session KV directly between the shared arena and the spill file.
 // A Ruby string for a full context would temporarily cost several GiB.
 static VALUE transfer_arena(VALUE self, VALUE file, VALUE position, VALUE offset, VALUE bytes, VALUE restore) {
-    int fd = NUM2INT(file);
-    off_t pos = NUM2LL(position);
-    size_t left = NUM2SIZET(bytes);
-    char *p = region(get_device(self), offset, left);
-    if (pos < 0 || left > (size_t)(INT64_MAX - pos))
-        rb_raise(rb_eRangeError, "invalid session file range");
-    while (left) {
-        size_t size = MIN(left, 8 << 20);
-        ssize_t n = RTEST(restore) ? pread(fd, p, size, pos) : pwrite(fd, p, size, pos);
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n < 0)
-            rb_sys_fail("transferring session KV");
-        if (!n)
-            rb_raise(rb_eIOError, "short session KV transfer");
-        pos += n;
-        p += n;
-        left -= n;
-    }
+    size_t n = NUM2SIZET(bytes);
+    citron_transfer_file(NUM2INT(file), NUM2LL(position), region(get_device(self), offset, n), n, RTEST(restore));
     return Qnil;
 }
 
