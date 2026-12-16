@@ -302,15 +302,73 @@ static void compile(CPU *d, Command *c, VALUE cmd, void *tmp) {
 
 #include "cpu_probe.h"
 
-// Dense projections split four-row panels. Routed projections split the
-// eight real expert slices without copying or expanding the experts.
+// If up is supplied, consume both matrices with the same packed input
+// and store just the activated rows in the gate destination.
+static void routed_projection(CPU *d, const Command *c, int id, int nt, const char *up_weights) {
+    const uint32_t *p = c->p;
+    int cols = p[3], rows = p[4], nb = cols / 256;
+    const char *w = (const char *)(d->w + p[0]);
+    const float *x = d->a + p[1];
+    float *y = d->a + p[2];
+    block_q8_K input[8];
+    // Keep gate, up and SwiGLU on the same four-row boundaries.
+    int groups = rows * 8 / 4;
+    int first = groups * id / nt * 4, last = groups * (id + 1) / nt * 4;
+    if (p[7] == 1)
+        pack_k(x, input, nb);
+    for (int r = first; r < last;) {
+        int slot = r / rows, n = (last - r < rows - r % rows ? last - r : rows - r % rows);
+        float selected = d->a[p[6] + slot];
+        int expert = (selected >= 0 && selected < 256) ? (int)selected : 0;
+        size_t offset = (expert * rows + r % rows) * c->stride;
+        const void *src = w + offset;
+        const void *up = up_weights ? up_weights + offset : NULL;
+        if (p[7] == 8)
+            pack_k(x + slot * cols, input, nb);
+        switch (c->op) {
+        case OP_mv_q4_k:
+            q4_matvec(n, nb, src, input, y + r);
+            break;
+        case OP_mv_iq1_s:
+            if (up)
+                iq1_s_swiglu(n, src, up, input, y + r, d->iq1);
+            else
+                iq1_s_matvec(n, nb, src, input, y + r, d->iq1);
+            break;
+        case OP_mv_iq1_m:
+            if (up)
+                iq1_m_swiglu(n, src, up, input, y + r, d->iq1);
+            else
+                iq1_m_matvec(n, nb, src, input, y + r, d->iq1);
+            break;
+        case OP_mv_iq2_xxs:
+            if (up)
+                iq2_xxs_swiglu(n, src, up, input, y + r, d->iq2);
+            else
+                iq2_xxs_matvec(n, nb, src, input, y + r, d->iq2);
+            break;
+        case OP_mv_iq2_xs:
+            iq2_xs_matvec(n, nb, src, input, y + r, d->iq2);
+            break;
+        default:
+            break;
+        }
+        r += n;
+    }
+}
+
+// Dense projections split four-row panels.
 static void projection(CPU *d, const Command *c, int id, int nt) {
     if (d->probe) {
         probe_projection(d, c, id, nt);
         return;
     }
     const uint32_t *p = c->p;
-    int cols = p[3], rows = p[4], slots = p[5], nb = cols / 256;
+    if (p[5] == 8) {
+        routed_projection(d, c, id, nt, NULL);
+        return;
+    }
+    int cols = p[3], rows = p[4], nb = cols / 256;
     const char *w = (const char *)(d->w + p[0]);
     const float *x = d->a + p[1];
     float *y = d->a + p[2];
@@ -319,42 +377,6 @@ static void projection(CPU *d, const Command *c, int id, int nt) {
         block_q8_0 q[256];
         uint16_t bf[8192];
     } input;
-    if (slots == 8) {
-        // Keep gate, up and SwiGLU on the same four-row boundaries.
-        int groups = rows * slots / 4;
-        int first = groups * id / nt * 4, last = groups * (id + 1) / nt * 4;
-        if (p[7] == 1)
-            pack_k(x, input.k, nb);
-        for (int r = first; r < last;) {
-            int slot = r / rows, n = (last - r < rows - r % rows ? last - r : rows - r % rows);
-            float selected = d->a[p[6] + slot];
-            int expert = (selected >= 0 && selected < 256) ? (int)selected : 0;
-            const void *src = w + (expert * rows + r % rows) * c->stride;
-            if (p[7] == 8)
-                pack_k(x + slot * cols, input.k, nb);
-            switch (c->op) {
-            case OP_mv_q4_k:
-                q4_matvec(n, nb, src, input.k, y + r);
-                break;
-            case OP_mv_iq1_s:
-                iq1_s_matvec(n, nb, src, input.k, y + r, d->iq1);
-                break;
-            case OP_mv_iq1_m:
-                iq1_m_matvec(n, nb, src, input.k, y + r, d->iq1);
-                break;
-            case OP_mv_iq2_xxs:
-                iq2_xxs_matvec(n, nb, src, input.k, y + r, d->iq2);
-                break;
-            case OP_mv_iq2_xs:
-                iq2_xs_matvec(n, nb, src, input.k, y + r, d->iq2);
-                break;
-            default:
-                break;
-            }
-            r += n;
-        }
-        return;
-    }
     int first = (rows / 4 * id / nt) * 4, last = (rows / 4 * (id + 1) / nt) * 4;
     if (rows == 1)
         last = (id == 0);
@@ -493,7 +515,12 @@ static int split_candidate(const Command *c) {
 }
 
 static void branch_input(CPU *d, const Command *gate, int id, int nt) {
-    // Each worker owns matching rows through the activation.
+    // split_candidate checked the input, IDs and shape for both projections.
+    if (!d->probe && gate->op == gate[1].op &&
+        (gate->op == OP_mv_iq1_s || gate->op == OP_mv_iq1_m || gate->op == OP_mv_iq2_xxs)) {
+        routed_projection(d, gate, id, nt, (const char *)(d->w + gate[1].p[0]));
+        return;
+    }
     projection(d, gate, id, nt);
     projection(d, gate + 1, id, nt);
     if (!d->probe)

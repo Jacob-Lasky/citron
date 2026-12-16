@@ -37,6 +37,29 @@ static inline float32x4_t sigmoid4(float32x4_t x) {
     return vdupq_n_f32(1) / (1.f + y * vreinterpretq_f32_s32((vcvtq_s32_f32(n) + 127) << 23));
 }
 
+// A worker consumes gate and up together. Keep each dot product in the
+// original block order, then apply SwiGLU to four rows at a time.
+#define IQ_SWIGLU(name)                                                                                                \
+    static void name##_swiglu(int rows, const block_##name *gate, const block_##name *up, const block_q8_K *x,         \
+                              float *out, const int8x8_t *table) {                                                     \
+        for (int r = 0; r < rows; r += 4) {                                                                            \
+            float g[4] = {0}, u[4] = {0};                                                                              \
+            for (int j = 0; j < 4; j++) {                                                                              \
+                float32x2_t pair = {0};                                                                                \
+                for (int k = 0; k < 8; k++)                                                                            \
+                    pair = name##_pair(gate++, up++, x + k, pair, table);                                              \
+                g[j] = pair[0];                                                                                        \
+                u[j] = pair[1];                                                                                        \
+            }                                                                                                          \
+            float32x4_t v = vld1q_f32(g);                                                                              \
+            vst1q_f32(out + r, v * sigmoid4(v) * vld1q_f32(u));                                                        \
+        }                                                                                                              \
+    }
+IQ_SWIGLU(iq1_s)
+IQ_SWIGLU(iq1_m)
+IQ_SWIGLU(iq2_xxs)
+#undef IQ_SWIGLU
+
 static inline int8x16_t quant16(const float *x, float scale) {
     int16x4_t a[4];
     for (int j = 0; j < 4; j++)
