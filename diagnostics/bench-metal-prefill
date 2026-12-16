@@ -78,7 +78,7 @@ begin
   state = target.snapshot
   chunk = ids.slice(pos,batch)
   target.prefill(chunk)
-  expected = Digest::SHA256.digest(target.snapshot.first)
+  expected = Digest::SHA256.digest(target.snapshot.dig(0,0))
   ops = graph.commands(pos,batch,false)
   groups = ops.chunk { |cmd| shape(cmd) }.to_a
   times,work = Hash.new(0.0),Hash.new(0)
@@ -102,7 +102,7 @@ begin
     else
       groups.each { |name,cmds| times[name] += run.call(cmds)/4 }
     end
-    abort 'recurrent state mismatch' unless Digest::SHA256.digest(target.snapshot.first)==expected
+    abort 'recurrent state mismatch' unless Digest::SHA256.digest(target.snapshot.dig(0,0))==expected
   end
   total = times.values.sum
   puts 'position %d, batch %d, split total %.3f ms, %.3f useful projection GFLOP/token' %

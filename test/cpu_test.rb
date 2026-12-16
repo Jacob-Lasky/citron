@@ -213,8 +213,8 @@ class CPUDeviceTest < Minitest::Test
     anchor = target.step(prompt.last).unpack1('L')
     initial = target.snapshot
     fingerprint = lambda do
-      state,history = target.snapshot
-      [Digest::SHA256.digest(state),history,target.tokens.dup]
+      ranges,history = target.snapshot
+      [Digest::SHA256.digest(ranges.first),history,target.tokens.dup]
     end
     proposal = nil
     target.define_singleton_method(:propose) do |id,params|

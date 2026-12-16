@@ -105,7 +105,7 @@ module Citron
       slot, sizes, history = target
       parts = @spill.load(slot,sizes)
       draft = [draft[0],draft[1],parts.pop(draft.last)] if draft
-      [[@metal ? parts.first : parts,history],draft]
+      [[parts,history],draft]
     end
 
     private def snapshot
@@ -114,7 +114,7 @@ module Citron
 
       # The target and drafter share one slot. Keep the embedding history
       # and draft ring positions with the range lengths in memory.
-      parts = Array(target.first)
+      parts = target.first
       if draft
         first, next_pos, ranges = draft
         parts += ranges

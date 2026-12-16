@@ -86,7 +86,8 @@ module Citron
       @embedding&.close
     end
 
-    def snapshot = [@device.read(0,@state_bytes),@embedding.checkpoint]
+    # Metal has a single contiguous state range.
+    def snapshot = [[@device.read(0,@state_bytes)],@embedding.checkpoint]
 
     def kv_bytes(tokens) = @graph.kv_ranges(tokens).sum(&:last)
 
@@ -110,8 +111,8 @@ module Citron
 
     def rewind(n,saved)
       raise ArgumentError, 'missing Metal checkpoint' if n>0 && !saved
-      state,history = saved
-      @device.write(0,state || "\0"*@state_bytes)
+      ranges,history = saved
+      @device.write(0,ranges ? ranges.fetch(0) : "\0"*@state_bytes)
       @embedding.restore(history || @initial)
       @tokens.slice!(n..)
     end
