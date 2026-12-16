@@ -2,11 +2,11 @@ require 'minitest/autorun'
 require_relative '../lib/citron/prompt_cache'
 
 class PromptSpillTest < Minitest::Test
-  # Metal-style snapshots: [state bytes, embedding history].
+  # Target snapshots: [state ranges, embedding history].
   class Target
     attr_accessor :position
     def state_bytes = 32
-    def snapshot = [format('%032d',position), "history #{position}"]
+    def snapshot = [[format('%032d',position)], "history #{position}"]
   end
 
   class SessionTarget
@@ -18,7 +18,7 @@ class PromptSpillTest < Minitest::Test
     def position = @tokens.size
     def state_bytes = 16
     def kv_bytes(n) = n*8
-    def snapshot = [[position,@tokens.sum].pack('Q2'),@tokens.last]
+    def snapshot = [[[position,@tokens.sum].pack('Q2')],@tokens.last]
 
     def prefill(ids)
       pos = position
@@ -45,8 +45,9 @@ class PromptSpillTest < Minitest::Test
   end
 
   def cache(target = SessionTarget.new, sessions:4, ram_mib:8192)
-    c = Citron::PromptCache.new(nil,nil,1 << 20,sessions:sessions,metal:true,ram_mib:ram_mib,storage: :file)
+    c = Citron::PromptCache.new(nil,nil,1 << 20,sessions:sessions,ram_mib:ram_mib,storage: :file)
     c.instance_variable_set(:@target,target)
+    c.define_singleton_method(:bind) { |*| } # Keep the stub target instead of building graphs.
     c
   end
 
@@ -67,7 +68,7 @@ class PromptSpillTest < Minitest::Test
     c&.close
   end
 
-  def test_metal_session_eviction_and_close
+  def test_session_eviction_and_close
     c = cache(sessions:3)
     %w[a b c].each { |k| assert_equal 0,warm(c,k,[1,k.ord,3]) }
     parked = c.instance_variable_get(:@parked)
@@ -148,7 +149,7 @@ class PromptSpillTest < Minitest::Test
     assert_equal [8192, 16384, 20000], table.keys
     table.each do |pos, entry|
       state, draft = c.send(:saved_state, entry)
-      assert_equal [format('%032d', pos), "history #{pos}"], state
+      assert_equal [[format('%032d', pos)], "history #{pos}"], state
       assert_nil draft
     end
     # A newer non-multiple replaces 20000 and reuses its slot.
@@ -158,7 +159,7 @@ class PromptSpillTest < Minitest::Test
     table = c.instance_variable_get(:@checkpoints)
     assert_equal [8192, 16384, 24000], table.keys
     assert_equal slot, table[24000].first.first
-    assert_equal format('%032d', 24000), c.send(:saved_state, table[24000]).first.first
+    assert_equal [format('%032d', 24000)], c.send(:saved_state, table[24000]).first.first
     # Rewinding to the start finds no checkpoint and resets the target.
     assert_equal [nil, nil], c.send(:saved_state, table[0])
   ensure

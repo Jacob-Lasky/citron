@@ -23,6 +23,7 @@ int citron_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count);
 uint32_t citron_host_table_offset(Compute *c);
 void *citron_transfer_address(Compute *c,uint64_t offset,uint32_t bytes);
 void citron_input(Compute *c, uint64_t offset, uint32_t bytes);
+void citron_inputs(Compute *c, const uint64_t *offsets, const uint32_t *bytes, unsigned n);
 void citron_output(Compute *c, uint64_t offset, uint32_t bytes);
 int citron_finish(Compute *c);
 int citron_run(Compute *c);

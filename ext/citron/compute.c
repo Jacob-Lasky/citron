@@ -183,6 +183,23 @@ static VALUE r_input(VALUE self, VALUE ctx, VALUE offset, VALUE bytes) {
     return Qnil;
 }
 
+// Compute.inputs(ctx, [[offset, bytes], ...]): one upload with one barrier.
+static VALUE r_inputs(VALUE self, VALUE ctx, VALUE ranges) {
+    Check_Type(ranges, T_ARRAY);
+    long n = RARRAY_LEN(ranges);
+    if (n > 16) rb_raise(rb_eArgError, "at most 16 input ranges");
+    uint64_t offsets[16];
+    uint32_t bytes[16];
+    for (long i = 0; i < n; ++i) {
+        VALUE r = rb_ary_entry(ranges, i);
+        Check_Type(r, T_ARRAY);
+        offsets[i] = NUM2ULL(rb_ary_entry(r, 0));
+        bytes[i] = NUM2UINT(rb_ary_entry(r, 1));
+    }
+    citron_inputs(gpu(ctx), offsets, bytes, (unsigned)n);
+    return Qnil;
+}
+
 static VALUE r_output(VALUE self, VALUE ctx, VALUE offset, VALUE bytes) {
     citron_output(gpu(ctx), NUM2ULL(offset), NUM2UINT(bytes));
     return Qnil;
@@ -324,6 +341,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "begin_extra", r_begin_extra, 2);
     rb_define_singleton_method(mod, "run_draft", r_run_draft, 2);
     rb_define_singleton_method(mod, "input", r_input, 3);
+    rb_define_singleton_method(mod, "inputs", r_inputs, 2);
     rb_define_singleton_method(mod, "output", r_output, 3);
     rb_define_singleton_method(mod, "bind_shared_buffer", r_bind_shared_buffer, 3);
     rb_define_singleton_method(mod, "link", r_link, 5);

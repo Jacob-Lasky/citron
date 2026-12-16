@@ -592,20 +592,32 @@ int citron_transfer_kv(Compute *c, uint32_t offset, uint32_t scratch, uint32_t n
     return rc;
 }
 
-void citron_input(Compute *c, uint64_t offset, uint32_t bytes) {
-    uint32_t host=transfer_offset(c,offset,bytes);
-    if (host==UINT32_MAX) { c->invalid_transfer=1; return; }
+// Upload n input ranges with one barrier on each side, rather than one per
+// range: a run's inputs (tokens, positions, PLE rows, rotary positions...)
+// are recorded together.
+void citron_inputs(Compute *c, const uint64_t *offsets, const uint32_t *bytes, unsigned n) {
+    VkBufferCopy local[16], shared[16];
+    unsigned nlocal = 0, nshared = 0;
+    if (n > 16) { c->invalid_transfer=1; return; }
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t host=transfer_offset(c,offsets[i],bytes[i]);
+        if (host==UINT32_MAX) { c->invalid_transfer=1; return; }
+        VkBufferCopy copy = {host, (uint32_t)offsets[i], bytes[i]};
+        if (offsets[i] >> 32) shared[nshared++] = copy; else local[nlocal++] = copy;
+    }
     // A shared input may reuse bytes just read by the preceding group's
     // compute dispatches or residual copy. Order the overwrite after both.
-    if (offset >> 32)
+    if (nshared)
         memory_barrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    VkBufferCopy copy = {host, (uint32_t)offset, bytes};
-    vkCmdCopyBuffer(c->cmd, c->buffer, offset>>32 ? c->workspace : c->local_buffer, 1, &copy);
+    if (nlocal) vkCmdCopyBuffer(c->cmd, c->buffer, c->local_buffer, nlocal, local);
+    if (nshared) vkCmdCopyBuffer(c->cmd, c->buffer, c->workspace, nshared, shared);
     memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 }
+
+void citron_input(Compute *c, uint64_t offset, uint32_t bytes) { citron_inputs(c, &offset, &bytes, 1); }
 
 void citron_output(Compute *c, uint64_t offset, uint32_t bytes) {
     uint32_t host=transfer_offset(c,offset,bytes);

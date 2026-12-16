@@ -140,13 +140,10 @@ module Citron
             ranges << @kv_scratch
           end
           arena = Compute::TransferArena.new(ctx,ranges + extra_transfer_ranges + (lifetime ? @zero : []))
-          if previous
-            Compute.link(ctx, previous.first, @input * 4, previous.last * 4, input_width * 4)
-          else
-            Compute.input(ctx, @input * 4, input_width * 4)
-          end
-          Compute.input(ctx, @position * 4, 4)
-          extra_inputs.each { |addr, words| Compute.input(ctx, addr * 4, words * 4) }
+          Compute.link(ctx, previous.first, @input * 4, previous.last * 4, input_width * 4) if previous
+          inputs = [[@position * 4, 4]] + extra_inputs.map { |addr, words| [addr * 4, words * 4] }
+          inputs.unshift([@input * 4, input_width * 4]) unless previous
+          Compute.inputs(ctx, inputs)
         end
         record_input_transform(ctx,1)
         record_scalar_grids(ctx)
@@ -221,13 +218,10 @@ module Citron
     end
 
     def record_prompt_rows(ctx, previous, width, dispatches)
-      if previous
-        Compute.link(ctx, previous.first, @input*4, previous.last*4, width*input_width*4)
-      else
-        Compute.input(ctx, @input*4, width*input_width*4)
-      end
-      Compute.input(ctx, @position*4, width*4)
-      extra_inputs.each { |addr,words| Compute.input(ctx, addr*4, width*words*4) }
+      Compute.link(ctx, previous.first, @input*4, previous.last*4, width*input_width*4) if previous
+      inputs = [[@position*4, width*4]] + extra_inputs.map { |addr,words| [addr*4, width*words*4] }
+      inputs.unshift([@input*4, width*input_width*4]) unless previous
+      Compute.inputs(ctx, inputs)
       record_input_transform(ctx,width)
       dispatches.each { |kernel,params,groups,n,independent| record_grid(ctx,kernel,params,groups,n,independent) }
     end
