@@ -43,12 +43,34 @@ class PromptCacheTest < Minitest::Test
     tensor = Struct.new(:type)
     model = Struct.new(:metadata,:tensors).new(meta, {'blk.0.ffn_gate_exps.weight'=>tensor.new('IQ2_XXS'),
                                                      'blk.0.ffn_down_exps.weight'=>tensor.new('IQ3_S')})
+    if Citron::MOLTENVK
+      # Even models eligible for wide prefill need the non-matrix path.
+      assert_equal 16, Citron::Qwen4.prefill_batch(32768,model:model)
+      assert_equal 16, Citron::Qwen4.prefill_batch(262144,model:model,verifier:true)
+      return
+    end
     assert_equal 768, Citron::Qwen4.prefill_batch(32767,model:model)
     assert_equal 4096, Citron::Qwen4.prefill_batch(32768,model:model)
     assert_equal 4096, Citron::Qwen4.prefill_batch(262144,model:model,verifier:true)
     assert_equal 128, Citron::Qwen4.prefill_batch(65536,model:model,looped:true)
     meta['qwen4exp.expert_count'] = 128
     assert_equal 512, Citron::Qwen4.prefill_batch(65536,model:model,verifier:true)
+  end
+
+  def test_vulkan_session_restore
+    path = ENV['CITRON_VULKAN_MODEL']
+    skip unless path && defined?(Citron::Compute::Context)
+    c = Citron::PromptCache.new(Citron::GGUF.new(path),nil,4096,sessions:2)
+    # Exercise a full prompt batch and a tail before switching sessions.
+    a = Array.new(69) { |i| 100+i }
+    assert_equal 0,warm(c,a,'a')
+    target = c.instance_variable_get(:@target)
+    expected = target.step(a.last)
+    assert_equal 0,warm(c,a.reverse,'b')
+    assert_equal a.size-1,warm(c,a,'a')
+    assert_equal expected,target.step(a.last)
+  ensure
+    c&.close
   end
 
   def with_cache(sessions: 4, ram_mib: 8192)

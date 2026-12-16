@@ -56,6 +56,7 @@ module Citron
       end
       raise ArgumentError, "MTP requires Metal" if mtp
       batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
+      raise ArgumentError, 'MoltenVK requires --prefill-batch below 32' if MOLTENVK && batch >= 32
       looped = Weights.loop_adapter(looped) if looped
       if draft
         speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)

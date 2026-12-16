@@ -1,8 +1,9 @@
 require 'etc'
 require 'rbconfig'
+require_relative 'lib/citron/backend'
 
 JOBS = ENV.fetch('JOBS', [Etc.nprocessors, 8].min).to_s
-NATIVE_BUILD = 'build/citron-native'
+NATIVE_BUILD = Citron::NATIVE_BUILD
 LLAMA_SRC = 'deps/llama.cpp'
 LLAMA_BUILD = File.expand_path(ENV.fetch('LLAMA_BUILD', 'build/llama-vulkan'))
 
@@ -13,6 +14,7 @@ end
 desc 'Build the Ruby extension with statically linked llama.cpp and ggml'
 task native: :submodule do
   options = []
+  options << '-DCITRON_VULKAN=ON' if Citron::MOLTENVK
   %w[RUBY_HEADER_DIR RUBY_ARCH_HEADER_DIR].each do |key|
     options << "-D#{key}=#{ENV.fetch(key)}" if ENV.key?(key)
   end
@@ -25,7 +27,9 @@ end
 
 desc 'Compile Vulkan shaders and quantization tables'
 task shaders: :submodule do
-  sh 'make', '-f', 'ext/citron/shaders.mk', '-j', JOBS, 'all'
+  options = []
+  options << 'LANGFIX=' if Citron::MOLTENVK && !File.file?('deps/qwen4-langfix/langfix_v4.pt')
+  sh 'make', '-f', 'ext/citron/shaders.mk', '-j', JOBS, *options, 'all'
 end
 
 desc 'Prepare the bundled llama.cpp chat UI for citron --listen'
@@ -43,7 +47,7 @@ task chat_ui: :submodule do
 end
 
 desc 'Build Citron'
-task compile: (RUBY_PLATFORM.include?('darwin') ? [:native] : [:native, :shaders])
+task compile: (Citron::METAL ? [:native] : [:native, :shaders])
 task default: [:compile, :chat_ui]
 
 desc 'Compile the extra shaders for diagnostics and experimental benchmark modes'

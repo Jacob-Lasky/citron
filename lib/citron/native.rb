@@ -1,1 +1,2 @@
-require_relative '../../build/citron-native/citron_native'
+require_relative 'backend'
+require_relative "../../#{Citron::NATIVE_BUILD}/citron_native"

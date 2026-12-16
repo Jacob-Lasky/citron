@@ -18,6 +18,8 @@ module Citron
     attr_reader :ple_input, :rope_input
 
     def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
+      # At 32 rows the sparse indexer switches to RDNA3 cooperative matrices.
+      return 16 if MOLTENVK
       return 32 if tokens < 4096
       # Leave room for the two extra passes' KV and recurrent state at 256K.
       return 128 if looped

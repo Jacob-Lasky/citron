@@ -1,11 +1,12 @@
 #!/usr/bin/env ruby
 require 'optparse'
 
+require_relative '../lib/citron/backend'
 require_relative '../lib/citron/sampling'
 
 model = nil
 limit = nil
-metal = RUBY_PLATFORM.include?('darwin')
+metal = Citron::METAL
 context_size = metal ? 65_536 : 262_144
 gpu_index = nil
 listen = false
@@ -40,7 +41,8 @@ parser = OptionParser.new do |opts|
   if metal
     opts.on('--mtp', 'Use the embedded drafter on Metal or CPU (one proposal)') { request_defaults[:mtp] = true }
   else
-    opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)') do |index|
+    gpu_help = Citron::MOLTENVK ? 'MoltenVK GPU index' : 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)'
+    opts.on('--gpu INDEX', Integer, gpu_help) do |index|
       raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
       gpu_index = index
     end

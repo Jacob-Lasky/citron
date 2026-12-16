@@ -24,6 +24,17 @@ For the full set of benchmarks on MacBook Pro, see [benchmark-macbook.md](benchm
 
 **Vision on macOS.** For the CPU image encoder, we recommend [ggml-org’s Q8_0 projector for Qwen4-35B-A3B (586 MiB)](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf). It is 275 MiB smaller than BF16 and encoded two test images about 12× faster on an M4 Pro. Citron memory-maps the weights so macOS can reclaim the pages between images. The Metal server does not yet accept `--mmproj`.
 
+**Vulkan development on Apple silicon.** To exercise the Linux backend through MoltenVK, build and run with `CITRON_VULKAN=1`. The two builds coexist. Omit the variable to use Metal. Set `model` to the first GGUF shard before running the example.
+
+```sh
+brew install vulkan-headers vulkan-loader molten-vk shaderc spirv-tools
+CITRON_VULKAN=1 rake compile
+echo 'The capital of France is' | CITRON_VULKAN=1 bin/citron --model "$model" --raw-prompt --temperature 0 --max-output-tokens 8
+CITRON_VULKAN=1 CITRON_VULKAN_MODEL="$model" ruby test/prompt_cache_test.rb --name test_vulkan_session_restore
+```
+
+MoltenVK uses 16-token prefill batches because widths of 32 and above use RDNA3 cooperative matrices. It runs the Vulkan server and its RAM-backed session cache. Use an RDNA3 GPU to test wide prefill and measure Linux performance.
+
 The rest of this README is unchanged from upstream.
 
 ---

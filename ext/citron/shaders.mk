@@ -6,7 +6,8 @@ build:
 	mkdir -p $@
 
 LLAMA_SRC = deps/llama.cpp
-all: build/iq-tables.bin build/langfix.bin
+LANGFIX ?= build/langfix.bin
+all: build/iq-tables.bin $(LANGFIX)
 
 build/langfix.bin: deps/qwen4-langfix/langfix_v4.pt ext/citron/langfix.rb | build
 	ruby ext/citron/langfix.rb $< $@

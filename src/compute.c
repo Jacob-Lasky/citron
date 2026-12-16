@@ -156,18 +156,26 @@ fail:
     return rc;
 }
 
+#ifdef __APPLE__
+#define GPU_TYPE "Apple GPU"
+static int supported_gpu(const VkPhysicalDeviceProperties *props) {
+    return props->vendorID == 0x106b;
+}
+#else
+#define GPU_TYPE "RDNA3 Radeon"
 /* Citron's matrix kernels are written for the RDNA3 fragment layout (RDNA4
  * lays fragments out differently, #5). Product names identify RDNA3 under any
  * driver; RADV also names the chip (NAVI3x, or GFX11xx for integrated GPUs). */
-static int rdna3(const VkPhysicalDeviceProperties *props) {
+static int supported_gpu(const VkPhysicalDeviceProperties *props) {
     static const char *const names[] = {"RX 7", "PRO W7", "NAVI3", "GFX11"};
     if (props->vendorID != 0x1002) return 0;
     for (size_t i = 0; i < sizeof(names)/sizeof(*names); ++i)
         if (strstr(props->deviceName, names[i])) return 1;
     return 0;
 }
+#endif
 
-/* The GPU at index, or else the most preferred RDNA3 Radeon: an RX 7900 XTX
+/* The GPU at index, or else the most preferred GPU: an RX 7900 XTX
  * (the target), then another discrete GPU, then an integrated one. */
 static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu,
                            VkPhysicalDeviceProperties *props, char *error) {
@@ -183,10 +191,10 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
         if (index >= 0 && i != (uint32_t)index) continue;
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(devices[i], &p);
-        if (!rdna3(&p)) {
+        if (!supported_gpu(&p)) {
             if (index >= 0)
                 snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
-                         "Vulkan GPU %u is %s. Citron requires an RDNA3 Radeon.", i, p.deviceName);
+                         "Vulkan GPU %u is %s. Citron requires an " GPU_TYPE ".", i, p.deviceName);
             continue;
         }
         int rank = strstr(p.deviceName, "7900 XTX") ? 0 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : 2;
@@ -203,7 +211,7 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
         if (index >= 0)
             snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "Vulkan GPU index %d was not found", index);
         else
-            strcpy(error, "No RDNA3 Radeon is visible to Vulkan");
+            strcpy(error, "No " GPU_TYPE " is visible to Vulkan");
     }
     return VK_ERROR_INITIALIZATION_FAILED;
 }
@@ -233,6 +241,12 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         c->owns_device = 1;
         VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
         VkInstanceCreateInfo instance = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+#ifdef __APPLE__
+        const char *portability = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+        instance.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        instance.enabledExtensionCount = 1;
+        instance.ppEnabledExtensionNames = &portability;
+#endif
         CHECK(vkCreateInstance(&instance, NULL, &c->instance));
         CHECK(select_gpu(c->instance, gpu_index, &gpu, &props, device_error));
         c->gpu = gpu;
@@ -279,10 +293,15 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
             .storageBuffer16BitAccess = cooperative, .pNext = &v12};
         if (!cooperative) v12.pNext = NULL;
         v13.pNext = &v11;
-        const char *extensions[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
+        const char *extensions[2];
+        uint32_t extension_count = 0;
+#ifdef __APPLE__
+        extensions[extension_count++] = "VK_KHR_portability_subset";
+#endif
+        if (cooperative) extensions[extension_count++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
         VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .pNext = &v13,
-            .enabledExtensionCount = cooperative ? 1u : 0u, .ppEnabledExtensionNames = extensions};
+            .enabledExtensionCount = extension_count, .ppEnabledExtensionNames = extensions};
         CHECK(vkCreateDevice(gpu, &di, NULL, &c->device));
         vkGetDeviceQueue(c->device, family, 0, &c->queue);
     }
