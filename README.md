@@ -22,6 +22,8 @@ Features:
 
 For the full set of benchmarks on MacBook Pro, see [benchmark-macbook.md](benchmark-macbook.md).
 
+**Vision on macOS.** For the CPU image encoder, we recommend [ggml-org’s Q8_0 projector for Qwen4-35B-A3B (586 MiB)](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf). It is 275 MiB smaller than BF16 and encoded two test images about 12× faster on an M4 Pro. Citron memory-maps the weights so macOS can reclaim the pages between images. The Metal server does not yet accept `--mmproj`.
+
 The rest of this README is unchanged from upstream.
 
 ---
