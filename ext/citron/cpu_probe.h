@@ -79,16 +79,16 @@ static void probe_iq(CPU *d, const Command *c, int id) {
         const void *src = w + (d->probe == HOT_IQ ? 0 : i) * rows * c->stride;
         switch (c->op) {
         case OP_mv_iq1_s:
-            iq1_s_matvec(rows, blocks, src, x, out, d->iq1);
+            iq1_s_matvec(rows, blocks, src, x, out, iq1);
             break;
         case OP_mv_iq1_m:
-            iq1_m_matvec(rows, blocks, src, x, out, d->iq1);
+            iq1_m_matvec(rows, blocks, src, x, out, iq1);
             break;
         case OP_mv_iq2_xs:
-            iq2_xs_matvec(rows, blocks, src, x, out, d->iq2);
+            iq2_xs_matvec(rows, blocks, src, x, out, iq2);
             break;
         case OP_mv_iq2_xxs:
-            iq2_xxs_matvec(rows, blocks, src, x, out, d->iq2);
+            iq2_xxs_matvec(rows, blocks, src, x, out, iq2);
             break;
         default:
             break;

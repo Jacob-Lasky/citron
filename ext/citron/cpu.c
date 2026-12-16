@@ -61,7 +61,6 @@ struct CPU {
     int draft_prompt, draft_total;
     int prompt, total, end, pos;
     float cs[2][2][64];
-    int8x8_t iq1[4096], iq2[128];
     block_q8_0 mix_input[2][256];
     // One epoch per worker on its own cache line. Writers never share a
     // line, so a barrier costs one store and a scan of the other slots.
@@ -82,6 +81,10 @@ struct CPU {
     int shared_memory; // Weights and arena belong to a Metal device.
     uint32_t *pool_scratch; // Candidate scores for pool selection.
 };
+
+// All devices use the same codebooks. Keep them separate from mutable
+// per-device state and populate them once when the extension loads.
+static _Alignas(128) int8x8_t iq1[4096], iq2[128];
 
 static void check(int ok) {
     if (!ok)
@@ -331,24 +334,24 @@ static void routed_projection(CPU *d, const Command *c, int id, int nt, const ch
             break;
         case OP_mv_iq1_s:
             if (up)
-                iq1_s_swiglu(n, src, up, input, y + r, d->iq1);
+                iq1_s_swiglu(n, src, up, input, y + r, iq1);
             else
-                iq1_s_matvec(n, nb, src, input, y + r, d->iq1);
+                iq1_s_matvec(n, nb, src, input, y + r, iq1);
             break;
         case OP_mv_iq1_m:
             if (up)
-                iq1_m_swiglu(n, src, up, input, y + r, d->iq1);
+                iq1_m_swiglu(n, src, up, input, y + r, iq1);
             else
-                iq1_m_matvec(n, nb, src, input, y + r, d->iq1);
+                iq1_m_matvec(n, nb, src, input, y + r, iq1);
             break;
         case OP_mv_iq2_xxs:
             if (up)
-                iq2_xxs_swiglu(n, src, up, input, y + r, d->iq2);
+                iq2_xxs_swiglu(n, src, up, input, y + r, iq2);
             else
-                iq2_xxs_matvec(n, nb, src, input, y + r, d->iq2);
+                iq2_xxs_matvec(n, nb, src, input, y + r, iq2);
             break;
         case OP_mv_iq2_xs:
-            iq2_xs_matvec(n, nb, src, input, y + r, d->iq2);
+            iq2_xs_matvec(n, nb, src, input, y + r, iq2);
             break;
         default:
             break;
@@ -1134,8 +1137,6 @@ static CPU *new_device(VALUE klass, VALUE *self, VALUE cap, VALUE threads, VALUE
 // the CPU layout), then start the workers.
 static void start_device(CPU *d, VALUE commands) {
     check(d->arena > 0 && d->arena <= UINT32_MAX);
-    iq1_table(d->iq1);
-    iq2_table(d->iq2);
     VALUE scratch = rb_str_new(NULL, 4 * 8192 * 4);
     for (int i = 0; i < d->total; i++)
         compile(d, d->cmd + i, rb_ary_entry(commands, i), d->shared_memory ? NULL : RSTRING_PTR(scratch));
@@ -1524,6 +1525,8 @@ void citron_pack_weights(char *base, size_t bytes, VALUE list) {
 }
 
 void citron_init_cpu(VALUE citron) {
+    iq1_table(iq1);
+    iq2_table(iq2);
     VALUE klass = rb_define_class_under(citron, "CPUDevice", rb_cObject);
     rb_undef_alloc_func(klass);
     rb_define_singleton_method(klass, "performance_cores", cpu_threads, 0);
