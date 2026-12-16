@@ -166,6 +166,25 @@ static void route(float *x, float *ids, float *prob) {
         prob[j] /= sum;
 }
 
+// Share each expanded key across the four queries. Keep dot's accumulation
+// order so rounding cannot change the cutoff for pool selection.
+static inline float pool_score(const float *q, const __fp16 *key) {
+    float32x4_t sums[4][4] = {0};
+    for (int i = 0; i < 128; i += 16) {
+        for (int j = 0; j < 4; j++) {
+            float32x4_t x = vcvt_f32_f16(vld1_f16(key + i + 4 * j));
+            for (int h = 0; h < 4; h++)
+                sums[h][j] = vfmaq_f32(sums[h][j], x, vld1q_f32(q + 128 * h + i + 4 * j));
+        }
+    }
+    float score = 0;
+    for (int h = 0; h < 4; h++) {
+        float32x4_t *s = sums[h];
+        score += fmaxf(vaddvq_f32((s[0] + s[1]) + (s[2] + s[3])), 0);
+    }
+    return score;
+}
+
 // Scores are non-negative, so their bit patterns order like the values.
 // Find the 512th largest pattern from an 11-bit histogram, then refine only
 // the scores in its bin. Emit the larger scores, then the earliest ties,
@@ -397,6 +416,13 @@ static void attention_values(const float *scores, const uint32_t *selected, cons
         float values[64][32];
         int count = n - i < 64 ? n - i : 64;
         for (int j = 0; j < count; j++) {
+            // Selected pools are sparse. Fetch the next tile while expanding
+            // this one, before the eight heads consume the current tile.
+            if (i + j + 64 < n) {
+                unsigned next = selected[(i + j + 64) / 4] * 4 + j % 4;
+                if (next <= (unsigned)pos)
+                    __builtin_prefetch(kv + next * 32 + 16 + block);
+            }
             unsigned at = selected[(i + j) / 4] * 4 + j % 4;
             if (at > (unsigned)pos)
                 at = 0;

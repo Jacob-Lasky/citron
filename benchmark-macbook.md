@@ -423,6 +423,24 @@ Attention here covers QK, softmax and value accumulation. The 1,943-token code p
 
 For the short case, pass a prompt file instead of `code` with 32 steps. The file contained “Explain how this code works in detail and write tests for its numerical accuracy.” on one line followed by the first 30 lines of `src/neon/decode.h`. Timing varied more than the savings in QK. The first step after the common prefix showed RMS differences of 0.01395 in the last layer’s ungated attention output and 0.08742 in the vocabulary logits. Both include changes propagated from earlier layers.
 
+#### Parallel pool selection and value prefetch
+
+With `--gpu-experts 4`, eight CPU workers and MTP off, the following comparison used the 65,024-token Python prompt and a shorter version containing its first 4,015 and last 81 tokens. Each pair started from the same prefill checkpoint. A diagnostic build alternated the kernels from `60e8d9c` and the updated kernels, reversing the order in successive pairs. All six pairs at each length produced identical 256-token continuations and bit-identical final vocabulary logits.
+
+Each cell shows the old and new means in ms/token over the 255 steps after the first token. The rate uses total elapsed time with tracing enabled.
+
+| Stage | 4,096 tokens | 65,024 tokens |
+|---|---:|---:|
+| Pool scores | 0.035 → 0.035 | 0.402 → 0.394 |
+| Pool selection | 0.042 → 0.041 | 0.361 → 0.117 |
+| Value accumulation | 0.504 → 0.452 | 0.505 → 0.473 |
+| All three plus QK and softmax | 1.083 → 1.029 | 1.853 → 1.547 |
+| Generation, tokens/s | 78.55 → 78.62 | 72.28 → 73.99 |
+
+Selection runs in parallel from 4,096 complete pools (16,384 tokens) onward. Each worker refines the same cutoff and counts winners in preceding slices to preserve the original order, including ties. Value accumulation prefetches the next 64 positions while expanding the current tile. The five attention stages together took less time in every pair. Whole-token times varied enough to obscure the improvement at 4,096 tokens.
+
+With MTP enabled, the same five stages took 1.051 → 1.020 ms per emitted token at 4,096 tokens and 1.944 → 1.623 ms at 65,024 tokens over six pairs. Pool selection accounted for 0.287 ms of the long-context improvement. Four separate pairs with tracing disabled measured 91.47 → 91.89 and 80.22 → 83.54 tokens/s respectively. Only the longer prompt improved in all four pairs. Both versions accepted 118 of 137 proposals on each prompt. A separate replay compared both rows of every verifier call and found bit-identical logits.
+
 ### Single-thread CPU kernels on M4 Pro
 
 Run `rake cpu_bench` and then `build/bench-cpu "$model"` with the first Qwen4-35B-A3B-UD-IQ1_S shard. Both shards must be in the same directory. Append a format such as `iq1_s` to run just that format. The NEON kernels use ARM dot product and BF16 instructions. The test runs one high-priority thread and lets macOS choose the core.

@@ -47,6 +47,9 @@ typedef struct {
     CPU *cpu;
     int id;
     pthread_t thread;
+    // At most 65536 pools shared by at least two workers.
+    uint16_t pool_counts[2048 + 128];
+    int pool_max;
 } Worker;
 struct CPU {
     float *w, *a;
@@ -673,6 +676,76 @@ static void barrier(CPU *d, int id, int nt, unsigned *epoch) {
             __asm__ volatile("yield");
 }
 
+// As in select_pools, start with the high 11 bits, then refine the
+// cutoff in three 7-bit passes. Each worker filters its own slice.
+// Alternate histograms so a writer cannot overtake the previous readers.
+static void select_pools_parallel(CPU *d, const uint32_t *bits, uint32_t *ids, int n, int id, int nt, unsigned *epoch) {
+    int first = n * id / nt, last = n * (id + 1) / nt;
+    uint32_t *cand = d->pool_scratch + first;
+    const uint32_t *src = bits + first;
+    int m = last - first, rank = 512, above = 0, ties = 0;
+    uint32_t cutoff = 0;
+    for (int shift = 21; shift >= 0; shift -= 7) {
+        int offset = (shift / 7) & 1 ? 0 : 2048;
+        int mask = shift == 21 ? 2047 : 127;
+        uint16_t *counts = d->workers[id].pool_counts + offset;
+        memset(counts, 0, (mask + 1) * sizeof(*counts));
+        int top = 0;
+        for (int i = 0; i < m; i++) {
+            int b = (src[i] >> shift) & mask;
+            counts[b]++;
+            if (b > top)
+                top = b;
+        }
+        if (shift == 21)
+            d->workers[id].pool_max = top;
+        barrier(d, id, nt, epoch);
+
+        // Count winners in earlier slices for a stable, disjoint scatter.
+        if (shift == 21) {
+            for (int j = 0; j < nt; j++)
+                if (d->workers[j].pool_max > top)
+                    top = d->workers[j].pool_max;
+        } else {
+            top = mask;
+        }
+        for (int b = top;; b--) {
+            int before = 0;
+            for (int j = 0; j < id; j++)
+                before += d->workers[j].pool_counts[offset + b];
+            int total = before;
+            for (int j = id; j < nt; j++)
+                total += d->workers[j].pool_counts[offset + b];
+            if (total >= rank) {
+                cutoff |= (uint32_t)b << shift;
+                ties = before;
+                break;
+            }
+            above += before;
+            rank -= total;
+        }
+        if (shift) {
+            int k = 0;
+            for (int i = 0; i < m; i++) {
+                uint32_t v = src[i];
+                cand[k] = v;
+                k += (v >> shift) == (cutoff >> shift);
+            }
+            src = cand;
+            m = k;
+        }
+    }
+    int equal = 512 - rank + ties;
+    for (int i = first; i < last; i++) {
+        if (bits[i] > cutoff)
+            ids[above++] = i;
+        else if (bits[i] == cutoff && equal < 512)
+            ids[equal++] = i;
+    }
+    if (!id)
+        ids[512] = n;
+}
+
 static void execute(CPU *d, int id) {
     int nt = d->nt;
     if (d->probe == STREAM) {
@@ -905,18 +978,12 @@ static void execute(CPU *d, int id) {
             case OP_pool_scores:
                 if (pools <= 512)
                     continue;
-                EACH(j, pools) {
-                    float x[128], sum = 0;
-                    const __fp16 *src = (const __fp16 *)A(1) + 128 * j;
-                    for (int i = 0; i < 128; i++)
-                        x[i] = src[i];
-                    for (int h = 0; h < 4; h++)
-                        sum += fmaxf(dot(x, A(0) + 128 * h, 128), 0);
-                    A(2)[j] = sum;
-                }
+                EACH(j, pools) A(2)[j] = pool_score(A(0), (const __fp16 *)A(1) + 128 * j);
                 break;
             case OP_select_pools:
-                if (!id)
+                if (nt > 1 && pools >= 4096)
+                    select_pools_parallel(d, (const uint32_t *)A(0), (uint32_t *)A(1), pools, id, nt, &target);
+                else if (!id)
                     select_pools(A(0), (uint32_t *)A(1), pools, d->pool_scratch);
                 break;
             case OP_qk:

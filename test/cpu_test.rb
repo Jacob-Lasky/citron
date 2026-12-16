@@ -102,6 +102,30 @@ class CPUDeviceTest < Minitest::Test
     end
   end
 
+  def test_pool_scores
+    # Small integral inputs give exact products in every reduction order.
+    rng = Random.new(71)
+    n = 517
+    queries = Array.new(4) { Array.new(128) { rng.rand(-3..3) } }
+    keys = Array.new(n) { Array.new(128) { rng.rand(2).zero? ? -1 : 1 } }
+    expected = keys.map do |key|
+      queries.sum { |q| [0,key.each_index.sum { |i| key[i]*q[i] }].max }
+    end
+    scores = 512+n*64
+    cmd = ['pool_scores',n,1,[0,512,scores,n].pack('L*')]
+    Tempfile.create('cpu-pool-scores') do |f|
+      f.write('test')
+      f.flush
+      dev = CPUDevice.open(f.fileno,[0,4],(scores+n)*4,n*4,3,[cmd],0)
+      dev.write(0,queries.flatten.pack('e*'))
+      dev.write(512*4,keys.flatten.map { |v| v>0 ? 0x3c00 : 0xbc00 }.pack('S*'))
+      dev.run(n*4-1,true)
+      assert_equal expected,dev.read(scores*4,n*4).unpack('e*')
+    ensure
+      dev&.close
+    end
+  end
+
   def test_pool_selection
     # More than 512 complete pools and one incomplete pool. The highest
     # scores come last, and ties at the cutoff should favor earlier pools.
@@ -123,8 +147,9 @@ class CPUDeviceTest < Minitest::Test
     # Long contexts with many ties at the cutoff: higher scores in pool
     # order, then the earliest ties.
     rng = Random.new(5)
-    [600,4097,16384,65536].each do |pools|
-      [->(_) { rng.rand(0..40)*0.25 }, ->(_) { rng.rand*8 }, ->(i) { i%3==0 ? 0.0 : rng.rand(0..3).to_f }].each do |gen|
+    [[600,4],[4095,4],[4096,3],[4097,8],[16384,1],[16384,8],[65536,2]].each do |pools,threads|
+      [->(_) { rng.rand(0..40)*0.25 }, ->(_) { rng.rand*8 }, ->(i) { i%3==0 ? 0.0 : rng.rand(0..3).to_f },
+       ->(_) { 1.0 }, ->(i) { i%31==0 ? 2.0 : 1.0+i%23*2.0**-23 }].each do |gen|
         scores = Array.new(pools) { |i| gen.(i) }.pack('e*').unpack('e*')
         cutoff = scores.sort.reverse[511]
         above = scores.each_index.select { |i| scores[i]>cutoff }
@@ -133,7 +158,7 @@ class CPUDeviceTest < Minitest::Test
         Tempfile.create('cpu-pools') do |f|
           f.write('test')
           f.flush
-          dev = CPUDevice.open(f.fileno,[0,4],(pools+513)*4,pools*4,4,[cmd],0)
+          dev = CPUDevice.open(f.fileno,[0,4],(pools+513)*4,pools*4,threads,[cmd],0)
           dev.write(0,scores.pack('e*'))
           dev.run(pools*4-1,true)
           assert_equal above+ties+[pools],dev.read(pools*4,513*4).unpack('L*')
