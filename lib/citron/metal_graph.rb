@@ -373,8 +373,8 @@ module Citron
       matrix('attn_output',attended,4096,2048)
     end
 
-    # Fewer than 32 tokens on Metal: three dispatches. Routing happens inside
-    # moe_gate, and the shared expert shares each dispatch with the routed one.
+    # Below 32 tokens Metal runs the shared and routed experts together.
+    # moe_gate selects the experts and applies SwiGLU before moe_down.
     def fused_experts(x)
       tensor = ->(name) { @model.tensors.fetch(@prefix+name+'.weight') }
       gate_type, down_type = tensor.('ffn_gate_exps').type, tensor.('ffn_down_exps').type
@@ -383,18 +383,18 @@ module Citron
       logits = matrix('ffn_gate_inp',x,2048,256)
       ids, probabilities = tmp(8),tmp(8)
       w = ->(name,dims,format) { weight(name+'.weight',dims,format) }
-      routed_gate, routed_up, shared_gate, shared_up = tmp(4096),tmp(4096),tmp(512),tmp(512)
+      routed_gate, shared_gate = tmp(4096),tmp(512)
       coeff, routed, shared = tmp(1),tmp(8*2048),tmp(2048)
-      # IQ1_S: 128 routed threadgroups; the others use a SIMD group per routed row.
-      routed_groups = gate_type=='IQ1_S' ? 128 : 1024
-      op("moe_gate_#{gate_type.downcase}",(routed_groups+128+1)*8,
+      # Compute gate and up together, four IQ1_S rows or two other rows per SIMD group.
+      routed_groups = gate_type=='IQ1_S' ? 128 : 256
+      op("moe_gate_#{gate_type.downcase}",(routed_groups+32+1)*8,
          w.('ffn_gate_exps',[2048,512,256],gate_type),w.('ffn_up_exps',[2048,512,256],gate_type),x,
-         routed_gate,routed_up,logits,ids,probabilities,
-         w.('ffn_gate_shexp',[2048,512],'Q5_K'),w.('ffn_up_shexp',[2048,512],'Q5_K'),shared_gate,shared_up,
+         routed_gate,logits,ids,probabilities,
+         w.('ffn_gate_shexp',[2048,512],'Q5_K'),w.('ffn_up_shexp',[2048,512],'Q5_K'),shared_gate,
          w.('ffn_gate_inp_shexp',[2048],'F32'),coeff)
-      op('moe_swiglu',(4608+255)/256*8,routed_gate,routed_up,shared_gate,shared_up)
-      groups = down_type=='IQ2_XXS' ? (256+64)*8 : (256+2048)*8
-      op("moe_down_#{down_type.downcase}",groups,w.('ffn_down_exps',[512,2048,256],down_type),routed_gate,routed,ids,
+      routed_groups = down_type=='IQ2_XXS' ? 64 : 512
+      op("moe_down_#{down_type.downcase}",(64+routed_groups)*8,
+         w.('ffn_down_exps',[512,2048,256],down_type),routed_gate,routed,ids,
          w.('ffn_down_shexp',[512,2048],'Q5_K'),shared_gate,shared)
       op('experts',64,routed,probabilities,shared,coeff)
       shared

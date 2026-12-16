@@ -966,8 +966,7 @@ DV_FAMILY(2)
 // Fused expert block for fewer than 32 tokens, one token per grid row. The
 // shared expert is small and latency-bound on its own, so each dispatch runs
 // it beside the routed experts on separate threadgroups:
-//   moe_gate: routing, routed gate and up, shared gate and up, shared coefficient
-//   moe_swiglu: both activations
+//   moe_gate: routing, gate/up projections with SwiGLU, shared coefficient
 //   moe_down: routed and shared down projections
 // Every batch size runs the same code per token.
 // ---------------------------------------------------------------------------
@@ -975,15 +974,6 @@ DV_FAMILY(2)
 #define MOE_ARGS device const float *w [[buffer(0)]], device float *a [[buffer(1)]], constant uint *p [[buffer(2)]], \
     uint2 tgp [[threadgroup_position_in_grid]], ushort sgi [[simdgroup_index_in_threadgroup]], \
     ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]
-
-// One SIMD group per row, 16 weights per lane step.
-#define MOE_ROW(F, wt, r, cols, total, x, lane, out) { \
-    float s_=0; \
-    for(uint i=lane;i<(cols)/16;i+=32) { \
-        float4x4 v_; rd<F>(wt,r,i,cols,total,v_); \
-        for(uint j=0;j<4;j++) s_+=dot(v_[j],(x)[i*4+j]); \
-    } \
-    out=simd_sum(s_); }
 
 // Top eight of 256 router scores from registers, with route's tie rules.
 inline void moe_select(device const float *scores, ushort lane, threadgroup uint *ids, threadgroup float *probs) {
@@ -1013,13 +1003,13 @@ inline half4 nib_lo(uint g) {   // low nibbles of bytes 0..3
     return half4(e0.x,e1.x,e0.y,e1.y);
 }
 inline half4 nib_hi(uint g) { return nib_lo(g>>4); }
-// IQ1_S routed gate/up rows for one (matrix, expert) pair: 64 rows per
-// threadgroup, eight per SIMD group. Each lane owns column groups lane and
-// lane+32 and keeps their activations and sums in registers.
+
+// Four gate/up pairs per SIMD group. Reuse the activation columns and
+// their sums across both projections and keep gate in a register.
 inline void moe_routed_iq1_s(device const float *w, device float *a, constant uint *p, uint t, uint tg, ushort sgi,
                              ushort lane, ushort tid, threadgroup uint *tab, threadgroup uint *ids,
                              threadgroup float *probs) {
-    if(sgi==0) moe_select(a+p[5]+256*t,lane,ids,probs);
+    if(sgi==0) moe_select(a+p[4]+256*t,lane,ids,probs);
     for(uint i=tid;i<2048;i+=256) tab[i]=iq1s_grid_gpu[i];
     device const float4 *x=(device const float4 *)(a+p[2]+t*2048);
     float4 xr[2][8]; float xs[2];
@@ -1029,11 +1019,12 @@ inline void moe_routed_iq1_s(device const float *w, device float *a, constant ui
         xs[k]=dot(tot,float4(1));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if(tg==0 && tid<8) { a[p[6]+8*t+tid]=ids[tid]; a[p[7]+8*t+tid]=probs[tid]; }
-    uint up=tg/64, slot=(tg/8)%8, r0=(tg%8)*64+sgi*8, expert=ids[slot];
-    device const block_iq1_s *base=(device const block_iq1_s *)(w+ulong(p[up]))+ulong(expert*512)*8;
+    if(tg==0 && tid<8) { a[p[5]+8*t+tid]=ids[tid]; a[p[6]+8*t+tid]=probs[tid]; }
+    uint slot=tg/16, r0=(tg%16)*32+sgi*4, expert=ids[slot];
+    float gate=0;
     for(short rr=0;rr<8;rr++) {
-        uint r=r0+rr;
+        uint r=r0+rr/2;
+        device const block_iq1_s *base=(device const block_iq1_s *)W(rr%2)+ulong(expert*512)*8;
         float acc=0;
         for(short k=0;k<2;k++) {
             uint g=lane+32*k, ib=g%8;
@@ -1057,88 +1048,90 @@ inline void moe_routed_iq1_s(device const float *w, device float *a, constant ui
             acc+=dl*s+ml*xs[k];
         }
         acc=simd_sum(acc);
-        if(!lane) a[p[3+up]+t*4096+slot*512+r]=acc;
+        if(rr%2==0) gate=acc;
+        else if(!lane) a[p[3]+t*4096+slot*512+r]=silu(gate)*acc;
     }
 }
 
-// p: 0 routed gate, 1 routed up, 2 x, 3 routed gate out, 4 routed up out,
-// 5 router scores, 6 ids out, 7 probs out, 8 shared gate, 9 shared up,
-// 10 shared gate out, 11 shared up out, 12 coefficient weights, 13 coefficient out.
-// Threadgroups: 128 routed, 128 shared (a SIMD group per row), 1 coefficient.
-#define MOE_GATE(name) \
-kernel void name(MOE_ARGS) { \
-    threadgroup uint tab[2048]; threadgroup uint ids[8]; threadgroup float probs[8]; \
-    uint t=tgp.y; \
-    if(tgp.x<128) { moe_routed_iq1_s(w,a,p,t,tgp.x,sgi,lane,tid,tab,ids,probs); return; } \
-    device const float4 *x=(device const float4 *)(a+p[2]+t*2048); \
-    uint sg=(tgp.x-128)*8+sgi; \
-    if(sg<1024) { \
-        uint up=sg/512, r=sg%512; \
-        float s; MOE_ROW(F_Q5_K,w+ulong(p[8+up]),r,2048,512,x,lane,s); \
-        if(!lane) a[p[10+up]+t*512+r]=s; \
-    } else if(sg==1024) { \
-        float s; MOE_ROW(F_F32,w+ulong(p[12]),0,2048,1,x,lane,s); \
-        if(!lane) a[p[13]+t]=s; \
-    } \
+// Reuse each input vector across four rows per SIMD group. Gate and up
+// each supply two rows, while down supplies all four from one matrix.
+template<int F, bool gated>
+inline void moe_four_rows(device const float *w, device const float *up, device const float4 *x,
+                          device float *out, uint r, ushort lane) {
+    constexpr uint cols=gated ? 2048 : 512;
+    constexpr uint rows=(gated ? 512 : 2048)*(F==F_Q5_K ? 1 : 256);
+    float sums[4]={};
+    for(uint i=lane;i<cols/16;i+=32) {
+        float4x4 input;
+        for(ushort j=0;j<4;j++) input[j]=x[i*4+j];
+        for(ushort k=0;k<4;k++) {
+            float4x4 v;
+            rd<F>(gated && k>=2 ? up : w,r+(gated ? k%2 : k),i,cols,rows,v);
+            for(ushort j=0;j<4;j++) sums[k]+=dot(v[j],input[j]);
+        }
+    }
+    for(ushort k=0;k<4;k++) sums[k]=simd_sum(sums[k]);
+    if(!lane) {
+        if(gated) for(ushort j=0;j<2;j++) out[j]=silu(sums[j])*sums[2+j];
+        else for(ushort j=0;j<4;j++) out[j]=sums[j];
+    }
 }
-MOE_GATE(moe_gate_iq1_s)
 
-// IQ1_M and IQ2_XXS run faster with a SIMD group per routed row and ggml's
-// block readers. Threadgroups: 1024 routed (each selects the experts),
-// then the shared rows and the coefficient as above.
+// p: routed gate, up, input, activated output, logits, ids, probabilities,
+// shared gate, up, activated output, coefficient weights, coefficient.
+inline void moe_shared_gate(device const float *w, device float *a, constant uint *p, uint t, uint sg, ushort lane) {
+    device const float4 *x=(device const float4 *)(a+p[2]+t*2048);
+    if(sg<256) {
+        moe_four_rows<F_Q5_K,true>(W(7),W(8),x,a+p[9]+t*512+sg*2,sg*2,lane);
+    } else if(sg==256) {
+        float sum=0;
+        device const float4 *coeff=(device const float4 *)W(10);
+        for(uint i=lane*4;i<512;i+=128)
+            for(ushort j=0;j<4;j++) sum+=dot(coeff[i+j],x[i+j]);
+        sum=simd_sum(sum);
+        if(!lane) a[p[11]+t]=sum;
+    }
+}
+
+kernel void moe_gate_iq1_s(MOE_ARGS) {
+    threadgroup uint tab[2048], ids[8];
+    threadgroup float probs[8];
+    if(tgp.x<128) moe_routed_iq1_s(w,a,p,tgp.y,tgp.x,sgi,lane,tid,tab,ids,probs);
+    else moe_shared_gate(w,a,p,tgp.y,(tgp.x-128)*8+sgi,lane);
+}
+
 #define MOE_GATE_ROWS(name, F) \
 kernel void name(MOE_ARGS) { \
     threadgroup uint ids[8]; threadgroup float probs[8]; \
     uint t=tgp.y, sg=tgp.x*8+sgi; \
+    if(tgp.x>=256) { moe_shared_gate(w,a,p,t,sg-2048,lane); return; } \
+    if(sgi==0) moe_select(a+p[4]+256*t,lane,ids,probs); \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    if(tgp.x==0 && tid<8) { a[p[5]+8*t+tid]=ids[tid]; a[p[6]+8*t+tid]=probs[tid]; } \
     device const float4 *x=(device const float4 *)(a+p[2]+t*2048); \
-    if(tgp.x<1024) { \
-        if(sgi==0) moe_select(a+p[5]+256*t,lane,ids,probs); \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
-        if(tgp.x==0 && tid<8) { a[p[6]+8*t+tid]=ids[tid]; a[p[7]+8*t+tid]=probs[tid]; } \
-        uint up=sg/4096, slot=(sg%4096)/512, r=sg%512; \
-        float s; MOE_ROW(F,w+ulong(p[up]),ids[slot]*512+r,2048,512*256,x,lane,s); \
-        if(!lane) a[p[3+up]+t*4096+slot*512+r]=s; \
-        return; \
-    } \
-    sg-=8192; \
-    if(sg<1024) { \
-        uint up=sg/512, r=sg%512; \
-        float s; MOE_ROW(F_Q5_K,w+ulong(p[8+up]),r,2048,512,x,lane,s); \
-        if(!lane) a[p[10+up]+t*512+r]=s; \
-    } else if(sg==1024) { \
-        float s; MOE_ROW(F_F32,w+ulong(p[12]),0,2048,1,x,lane,s); \
-        if(!lane) a[p[13]+t]=s; \
-    } \
+    uint slot=sg/256, r=(sg%256)*2; \
+    moe_four_rows<F,true>(W(0),W(1),x,a+p[3]+t*4096+sg*2,ids[slot]*512+r,lane); \
 }
 MOE_GATE_ROWS(moe_gate_iq1_m, F_IQ1_M)
 MOE_GATE_ROWS(moe_gate_iq2_xxs, F_IQ2_XXS)
 
-// p: routed gate, routed up, shared gate, shared up. 4096 + 512 per token.
-kernel void moe_swiglu(MOE_ARGS) {
-    uint t=tgp.y, i=tgp.x*256+tid;
-    if(i<4096) { uint j=t*4096+i; a[p[0]+j]=silu(a[p[0]+j])*a[p[1]+j]; }
-    else if(i<4608) { uint j=t*512+i-4096; a[p[2]+j]=silu(a[p[2]+j])*a[p[3]+j]; }
-}
-
 // p: 0 routed down, 1 routed x, 2 routed out, 3 ids, 4 shared down, 5 shared x, 6 shared out.
-// Shared rows come first: 2048 SIMD groups (256 threadgroups).
+// Shared rows come first: 512 SIMD groups (64 threadgroups).
 inline bool moe_shared_down(device const float *w, device float *a, constant uint *p, uint t, uint tg, ushort sgi,
                             ushort lane) {
-    if(tg>=256) return false;
-    uint r=tg*8+sgi;
+    if(tg>=64) return false;
+    uint r=(tg*8+sgi)*4;
     device const float4 *x=(device const float4 *)(a+p[5]+t*512);
-    float s; MOE_ROW(F_Q5_K,w+ulong(p[4]),r,512,2048,x,lane,s);
-    if(!lane) a[p[6]+t*2048+r]=s;
+    moe_four_rows<F_Q5_K,false>(W(4),nullptr,x,a+p[6]+t*2048+r,r,lane);
     return true;
 }
 kernel void moe_down_iq2_xs(MOE_ARGS) {
     uint t=tgp.y;
     if(moe_shared_down(w,a,p,t,tgp.x,sgi,lane)) return;
-    uint sg=(tgp.x-256)*8+sgi, slot=sg/2048, r=sg%2048;
+    uint sg=(tgp.x-64)*8+sgi, slot=sg/512, r=(sg%512)*4;
     uint expert=uint(a[p[3]+8*t+slot]);
     device const float4 *x=(device const float4 *)(a+p[1]+(t*8+slot)*512);
-    float s; MOE_ROW(F_IQ2_XS,w+ulong(p[0]),expert*2048+r,512,2048*256,x,lane,s);
-    if(!lane) a[p[2]+(t*8+slot)*2048+r]=s;
+    moe_four_rows<F_IQ2_XS,false>(W(0),nullptr,x,a+p[2]+(t*8+slot)*2048+r,expert*2048+r,lane);
 }
 // IQ2_XXS: 256 rows of one expert per threadgroup, grid and sign masks in
 // threadgroup memory, sixteen lanes per row with activations in registers.
@@ -1146,7 +1139,7 @@ kernel void moe_down_iq2_xxs(MOE_ARGS) {
     threadgroup uint2 tgrid[256], tsign[128];
     uint t=tgp.y;
     if(moe_shared_down(w,a,p,t,tgp.x,sgi,lane)) return;
-    uint tg=tgp.x-256, slot=tg/8, r0=(tg%8)*256+sgi*32;
+    uint tg=tgp.x-64, slot=tg/8, r0=(tg%8)*256+sgi*32;
     tgrid[tid]=as_type<uint2>(iq2xxs_grid[tid]);
     if(tid<128) {
         uchar s=ksigns_iq2xs[tid]; uint lo=0, hi=0;
