@@ -66,7 +66,7 @@ The server accepts concurrent clients and processes one generation at a time. Se
 
 The active KV cache stays in shared memory. During prefill, Citron saves recurrent state (about 63 MiB) every 8,192 tokens and just before the final prompt token. If a tail changes, Citron can rewind to the last matching checkpoint and replay from there. Only when switching sessions does it save the used KV rows and pooled keys to disk.
 
-`--cache-size MIB` sets the budget for checkpoints and inactive sessions (8 GiB by default). Citron evicts the least recently used sessions first. It unlinks temporary files in `TMPDIR` as soon as it opens them, so the cache disappears on exit.
+`--cache-size MIB` (also accepted as `--cache-ram MIB`) sets the budget for checkpoints and inactive sessions (8 GiB by default). `--cache-storage file` is the macOS default for Metal and Vulkan. Use `--cache-storage ram` to match the Linux default. Citron evicts the least recently used sessions first. It unlinks temporary files in `TMPDIR` as soon as it opens them, so the cache disappears on exit.
 
 Metal uses one shared allocation for packed weights. The 32 MiB n-gram cache and 4 MiB token cache fetch packed rows from SSD. Prompt processing overlaps these reads with the preceding GPU batch. The default prefill batch is 768 tokens. Attention processes 128 queries at a time to limit scratch space. With a 64K context and MTP off, `--prefill-batch 128` saves about 74 MiB and `--prefill-batch 1024` uses about 29 MiB more than the default. Large batches multiply half-precision tiles with float accumulation, so changing batch width can change the continuation. See the [Metal prefill measurements](#apple-silicon-metal-backend).
 

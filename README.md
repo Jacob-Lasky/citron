@@ -18,7 +18,7 @@ Features:
 - Contexts up to 256K, about 0.7 GiB more per 64K.
 - INT8 attention on the CPU by default (`--cpu-attention fp32` to disable).
 - MTP with `--mtp`.
-- The server caches up to four sessions by default (`--cache-sessions`) and runs one generation at a time. Prompt checkpoints and inactive sessions use temporary files.
+- The server caches up to four sessions by default (`--cache-sessions`) and runs one generation at a time. Both Metal and Vulkan use temporary files for prompt checkpoints and inactive sessions by default on macOS. Use `--cache-storage ram` to keep them in memory.
 
 For the full set of benchmarks on MacBook Pro, see [benchmark-macbook.md](benchmark-macbook.md).
 
@@ -30,10 +30,10 @@ For the full set of benchmarks on MacBook Pro, see [benchmark-macbook.md](benchm
 brew install vulkan-headers vulkan-loader molten-vk shaderc spirv-tools
 CITRON_VULKAN=1 rake compile
 echo 'The capital of France is' | CITRON_VULKAN=1 bin/citron --model "$model" --raw-prompt --temperature 0 --max-output-tokens 8
-CITRON_VULKAN=1 CITRON_VULKAN_MODEL="$model" ruby test/prompt_cache_test.rb --name test_vulkan_session_restore
+CITRON_VULKAN=1 CITRON_VULKAN_MODEL="$model" ruby test/prompt_cache_test.rb --name /vulkan/
 ```
 
-MoltenVK uses 16-token prefill batches because widths of 32 and above use RDNA3 cooperative matrices. It runs the Vulkan server and its RAM-backed session cache. Use an RDNA3 GPU to test wide prefill and measure Linux performance.
+MoltenVK uses 16-token prefill batches because widths of 32 and above use RDNA3 cooperative matrices. On Linux, Vulkan defaults to RAM. Use `--cache-storage file` to enable the same file-backed cache as on macOS. Use an RDNA3 GPU to test wide prefill and measure Linux performance.
 
 The rest of this README is unchanged from upstream.
 
