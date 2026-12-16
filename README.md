@@ -14,11 +14,11 @@ Throughput (tokens/s) with 65,024-token prompts in a 64K window:
 Features:
 
 - The GPU does the prefill and the CPU generates the tokens. Weights are shared in the main memory.
-- Use `--gpu-experts N` to run N of the eight routed experts per layer on Metal during CPU decode (default 0). On the M4 Pro, `--gpu-experts 4 --mtp` was fastest in the [Python benchmark](benchmark-macbook.md#gpu-only-integer-experts-and-the-frozen-python-prompt). Hybrid decode requires at least two CPU threads. The CPU handles routing, the shared expert and MTP drafting even at N=8. The GPU uses the same Q8_K activations and integer dot products as the CPU. If the handoff check fails or a transfer times out, Citron falls back to the CPU.
+- Use `--gpu-experts N` (1–8, default 0 disables it) to run attention and N routed experts per layer on Metal during CPU decode. Try `--gpu-experts 4 --mtp` on the M4 Pro. Hybrid decode requires at least two CPU threads. Metal computes QK, softmax and the weighted value sum for both KV heads. The CPU selects KV pools, routes experts, runs the shared expert and drafts MTP proposals. The routed experts use the same Q8_K activations and integer dot products as the CPU. Metal attention can change token choices due to rounding. If the handoff check fails or a transfer times out, Citron falls back to the CPU.
 - Use `--gpu-decode` for full Metal decode. It uses integer dot products for IQ1_S gate and up projections and floating-point activations for the remaining expert projections. This can change token choices.
 - 9.5 GiB peak at 64K context, mostly the 8.4 GiB of weights. The n-gram table and token embeddings stay on the SSD.
 - Contexts up to 256K, about 0.7 GiB more per 64K.
-- INT8 attention on the CPU by default (`--cpu-attention fp32` to disable).
+- CPU and hybrid decode quantize attention queries to INT8 by default (`--cpu-attention fp32` to disable).
 - MTP with `--mtp`.
 - The server caches up to four sessions by default (`--cache-sessions`) and runs one generation at a time. Both Metal and Vulkan use temporary files for prompt checkpoints and inactive sessions by default on macOS. Use `--cache-storage ram` to keep them in memory.
 

@@ -72,7 +72,7 @@ Metal uses one shared allocation for packed weights. The 32 MiB n-gram cache and
 
 All weights use the CPU decoder's layout, packed in memory at load without changing either file, and the Metal kernels read the same layout. The CPU kernels quantize activations, so greedy outputs can differ from `--gpu-decode`. See the [CPU measurements](#cpu-generation-on-m4-pro) and the [MTP comparison](#cpu-mtp-on-m4-pro).
 
-CPU generation quantizes attention queries to INT8 for faster scoring with ARM dot products. Use `--cpu-attention fp32` to keep float32 queries; the generated text can differ. Metal generation always uses float32. See the [speed and prediction comparison](#q8-query-key-scores-on-cpu).
+CPU generation quantizes attention queries to INT8 for faster scoring with ARM dot products. With `--gpu-experts N` for N above zero, Metal computes attention for both KV heads and rounds queries to the same INT8 grid. Use `--cpu-attention fp32` to keep float32 queries in either mode. Full Metal generation (`--gpu-decode`) always uses float32 queries. See the [speed and prediction comparison](#q8-query-key-scores-on-cpu).
 
 ## Earlier measurements
 

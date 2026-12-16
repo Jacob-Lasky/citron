@@ -82,7 +82,7 @@ struct CPU {
     enum { LIVE, EMPTY, PACK, SCAN, STREAM, FLAT_DENSE, FLAT_IQ, TILED_IQ, HOT_IQ } probe;
     uint64_t elapsed[OP_COUNT], waited[OP_COUNT];
     void *hybrid;
-    int metal_experts, offload;
+    int metal_experts, offload, attention_done;
     int shared_memory; // Weights and arena belong to a Metal device.
     uint32_t *pool_scratch; // Candidate scores for pool selection.
     uint64_t ffn_layer_ns[40], ffn_receive_ns[40];
@@ -987,6 +987,24 @@ static void execute(CPU *d, int id) {
                     select_pools(A(0), (uint32_t *)A(1), pools, d->pool_scratch);
                 break;
             case OP_qk:
+                // Both verifier rows have selected their pools and written KV.
+                // Hand them off together, then skip both QK/softmax/V triples.
+                if (d->offload && !c->second) {
+                    int rows = 1 + (d->active == d->verify);
+                    if (!id) {
+                        CitronAttentionRow input[2];
+                        for (int r = 0; r < rows; r++) {
+                            const uint32_t *q = c[3 * r].p;
+                            input[r] = (CitronAttentionRow){d->a + q[0], (const uint32_t *)(d->a + q[1]), d->a + q[4]};
+                        }
+                        d->attention_done = citron_hybrid_attention(d->hybrid, layer / rows, input);
+                    }
+                    barrier(d, id, nt, &target);
+                    if (d->attention_done) {
+                        step += 3 * rows - 1;
+                        break;
+                    }
+                }
                 if (pairs) {
                     EACH(j, 8)
                     attention(A(0), (const uint32_t *)A(1), (const block_q8_0 *)A(2), A(3), A(4), 2 * j, pos);
@@ -1080,7 +1098,7 @@ static void *forward(void *arg) {
     int verify = d->verify && d->active == d->verify;
     d->offload = (d->active == d->cmd || verify) && !d->probe ? d->metal_experts : 0;
     if (d->offload)
-        citron_hybrid_begin(d->hybrid, 1 + verify);
+        citron_hybrid_begin(d->hybrid, 1 + verify, d->pos, d->attention == SDOT_QK);
     for (int i = 0; i < 32; i++) {
         float freq = powf(1e7f, -i / 32.f);
         for (int row = 0; row <= verify; row++)
@@ -1102,7 +1120,7 @@ static void *forward(void *arg) {
         pthread_cond_wait(&d->finish, &d->lock);
     pthread_mutex_unlock(&d->lock);
     if (d->offload && !citron_hybrid_end(d->hybrid)) {
-        fprintf(stderr, "Metal expert handoff failed, continuing on CPU\n");
+        fprintf(stderr, "Metal handoff failed, continuing on CPU\n");
         d->metal_experts = 0;
     }
     return NULL;
@@ -1385,7 +1403,13 @@ static VALUE enable_metal_experts(VALUE self, VALUE count, VALUE source) {
         return Qfalse;
     CitronExpertLayer layers[40];
     int l = 0;
+    uint32_t kv = 0;
     for (int i = 0; i < d->prompt; i++) {
+        if (d->cmd[i].op == OP_qk) {
+            if (kv || !d->cmd[i].p[2])
+                return Qfalse;
+            kv = d->cmd[i].p[2];
+        }
         if (!d->cmd[i].split)
             continue;
         const Command *gate = d->cmd + i + ROUTED_GATE, *down = d->cmd + i + ROUTED_DOWN;
@@ -1395,8 +1419,11 @@ static VALUE enable_metal_experts(VALUE self, VALUE count, VALUE source) {
         layers[l++] = (CitronExpertLayer){
             gate->op == OP_mv_iq1_s ? "moe_gate_iq1_s" : gate->op == OP_mv_iq1_m ? "moe_gate_iq1_m" : "moe_gate_iq2_xxs",
             down->op == OP_mv_iq2_xxs ? "moe_down_iq2_xxs" : "moe_down_iq2_xs",
-            gate->p[0], gate[1].p[0], down->p[0]};
+            gate->p[0], gate[1].p[0], down->p[0], kv};
+        kv = 0;
     }
+    if (kv)
+        return Qfalse;
     d->hybrid = citron_hybrid_open(rb_ivar_get(self, rb_intern("@metal")), source, layers, n);
     if (!d->hybrid)
         return Qfalse;
@@ -1456,6 +1483,8 @@ static VALUE enable_mtp(VALUE self, VALUE second, VALUE draft, VALUE prefix) {
             Command *b = a + count + j;
             compile(d, b, rb_ary_entry(second, i + j), NULL);
             check(a[j].op == b->op);
+            if (b->op == OP_qk)
+                check(a[j].p[2] == b->p[2]);
             if (b->op <= OP_mv_iq2_xxs)
                 check(a[j].p[0] == b->p[0] && a[j].p[3] == b->p[3] && a[j].p[4] == b->p[4] && a[j].p[5] == b->p[5]);
             b->second = 1;

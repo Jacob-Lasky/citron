@@ -317,9 +317,15 @@ class MetalGenerationTest < Minitest::Test
     assert_equal 40,times.size
     assert_equal dev.ffn_ns,times.sum
     assert_equal 0,receive.sum
+    # At position zero attention returns V exactly. Later, Metal rounds
+    # differently from NEON, but the expert split must not change any logit.
+    hybrid = nil
     [1,4,8].each do |count|
       assert dev.enable_metal_experts(count,source)
-      assert cpu == run.call, "CPU logits changed with #{count} Metal experts"
+      logits = run.call
+      assert cpu.first == logits.first
+      hybrid ||= logits
+      assert hybrid == logits, "hybrid logits changed with #{count} Metal experts"
       assert_equal count,dev.metal_experts
     end
     times,receive = dev.ffn_layer_ns
@@ -332,6 +338,11 @@ class MetalGenerationTest < Minitest::Test
     fault = source.sub('ready = request == seq;', 'ready = request == seq && input[0] == as_type<uint>(seq * 2048.0f);')
     assert dev.enable_metal_experts(4,fault)
     assert cpu == run.call, 'fallback changed CPU logits'
+    assert_equal 0,dev.metal_experts
+    # Accept expert transfers, fail at the first attention request.
+    fault = source.sub('ready = request == seq;', 'ready = request == seq && args.y <= 2056;')
+    assert dev.enable_metal_experts(4,fault)
+    assert cpu == run.call, 'attention fallback changed CPU logits'
     assert_equal 0,dev.metal_experts
   ensure
     target&.close

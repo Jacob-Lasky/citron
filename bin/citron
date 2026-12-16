@@ -85,7 +85,7 @@ parser = OptionParser.new do |opts|
       request_defaults[:cpu_threads] = v
     end
     opts.on('--gpu-decode', 'Decode on Metal instead of the CPU') { request_defaults[:cpu_threads] = false }
-    opts.on('--gpu-experts N', Integer, 'Run N routed experts on Metal (0..8, default 0, requires at least 2 CPU threads)') do |n|
+    opts.on('--gpu-experts N', Integer, 'Run attention and N routed experts on Metal (1..8, 0 disables, requires at least 2 CPU threads)') do |n|
       raise OptionParser::InvalidArgument, 'expected 0..8 GPU experts' unless n.between?(0,8)
       request_defaults[:gpu_experts] = n
     end

@@ -150,26 +150,80 @@ void citron_metal_memory(VALUE self, void **weights, size_t *weight_bytes, void 
 }
 
 // Hybrid decode uses a single command buffer for all 40 layers. The only
-// storage touched concurrently by both processors is the mailbox.
+// concurrent writes exchanged by the processors go through the mailbox.
 @interface CitronHybrid : NSObject {
   @public
     id<MTLCommandQueue> queue;
     id<MTLCommandBuffer> command;
-    id<MTLBuffer> weights, scratch, mailbox;
+    id<MTLBuffer> weights, arena, scratch, mailbox;
     id<MTLComputePipelineState> acquire, publish, signal;
+    id<MTLComputePipelineState> quantize, qk, softmax, attend, reduce;
     id<MTLComputePipelineState> gate[40], down[40];
     CitronExpertLayer layer[40];
-    int count, failed;
+    int count, failed, rows, pos;
 }
 @end
 @implementation CitronHybrid
 @end
 
-enum { INPUT = 4, IDS = INPUT + 2048, MID = 2112, OUT = MID + 8 * 512, MAIL_INPUT = 64, MAIL_OUTPUT = 2176 };
+// Word offsets. Attention reuses the expert scratch and mailbox between
+// expert requests. Its input is [queries][selected pool IDs][new KV rows].
+enum {
+    INPUT = 4, IDS = INPUT + 2048, MID = 2112, OUT = MID + 8 * 512,
+    ROW_WORDS = 4096 + 513 + 272, PARTS = 32,
+    SCORES = INPUT + 2 * ROW_WORDS + 2, PARTIAL = SCORES + 2 * 16 * 2056,
+    MAIL_INPUT = 64, MAIL_OUTPUT = MAIL_INPUT + 2 * ROW_WORDS + 2,
+    ATTENTION_SEQ = 81 // Expert requests use 1..80 for two-row verification.
+};
 
-// Verification executes the anchor and proposed row consecutively at
-// each layer. Each has its own expert IDs and mailbox sequence number.
-static void encode_hybrid(CitronHybrid *h, int rows) {
+static void acquire_input(CitronHybrid *h, id<MTLComputeCommandEncoder> enc, uint32_t seq, uint32_t words) {
+    uint32_t request[] = {seq, words};
+    [enc setComputePipelineState:h->acquire];
+    [enc setBuffer:h->mailbox offset:0 atIndex:0];
+    [enc setBuffer:h->mailbox offset:MAIL_INPUT * 4 atIndex:1];
+    [enc setBuffer:h->scratch offset:0 atIndex:2];
+    [enc setBytes:request length:sizeof(request) atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+}
+
+static void signal_output(CitronHybrid *h, id<MTLComputeCommandEncoder> enc, uint32_t seq) {
+    [enc setComputePipelineState:h->signal];
+    [enc setBuffer:h->mailbox offset:0 atIndex:0];
+    [enc setBuffer:h->scratch offset:0 atIndex:1];
+    [enc setBytes:&seq length:4 atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+}
+
+static void encode_attention(CitronHybrid *h, id<MTLComputeCommandEncoder> enc, int l, int quantize) {
+    int rows = h->rows;
+    acquire_input(h, enc, ATTENTION_SEQ + l, rows * ROW_WORDS);
+    uint32_t batch[] = {h->pos, rows, PARTS};
+    [enc setBuffer:h->scratch offset:INPUT * 4 atIndex:0];
+    [enc setBuffer:h->arena offset:(NSUInteger)h->layer[l].kv_offset * 4 atIndex:1];
+    [enc setBuffer:h->scratch offset:SCORES * 4 atIndex:2];
+    [enc setBuffer:h->scratch offset:PARTIAL * 4 atIndex:3];
+    [enc setBytes:batch length:sizeof(batch) atIndex:4];
+    if (quantize) {
+        [enc setComputePipelineState:h->quantize];
+        [enc dispatchThreads:MTLSizeMake(4096, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    [enc setComputePipelineState:h->qk];
+    [enc dispatchThreads:MTLSizeMake(2 * 257 * 32, rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc setComputePipelineState:h->softmax];
+    [enc dispatchThreadgroups:MTLSizeMake(16, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc setComputePipelineState:h->attend];
+    [enc dispatchThreadgroups:MTLSizeMake(2 * PARTS, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc setComputePipelineState:h->reduce];
+    [enc setBuffer:h->mailbox offset:MAIL_OUTPUT * 4 atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(4096, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    signal_output(h, enc, ATTENTION_SEQ + l);
+}
+
+// Verification shares one attention request but uses separate expert
+// requests for the anchor and proposal at each layer.
+static void encode_hybrid(CitronHybrid *h, int rows, int pos, int quantize) {
+    h->rows = rows;
+    h->pos = pos;
     int probe = rows == 0;
     h->failed = 0;
     memset(h->mailbox.contents, 0, MAIL_INPUT * sizeof(float));
@@ -178,14 +232,11 @@ static void encode_hybrid(CitronHybrid *h, int rows) {
     id<MTLComputeCommandEncoder> enc = [h->command computeCommandEncoder];
     uint32_t steps = probe ? 3 : 40 * rows;
     for (uint32_t seq = 1; seq <= steps; seq++) {
-        [enc setComputePipelineState:h->acquire];
-        [enc setBuffer:h->mailbox offset:0 atIndex:0];
-        [enc setBuffer:h->mailbox offset:MAIL_INPUT * 4 atIndex:1];
-        [enc setBuffer:h->scratch offset:0 atIndex:2];
-        [enc setBytes:&seq length:4 atIndex:3];
-        [enc dispatchThreads:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        int l = probe ? 0 : (seq - 1) / rows;
+        if (!probe && (seq - 1) % rows == 0 && h->layer[l].kv_offset)
+            encode_attention(h, enc, l, quantize);
+        acquire_input(h, enc, seq, 2048 + h->count);
         if (!probe) {
-            int l = (seq - 1) / rows;
             const CitronExpertLayer *p = h->layer + l;
             uint32_t g[] = {p->gate_offset, p->up_offset, INPUT, MID, IDS};
             uint32_t d[] = {p->down_offset, MID, OUT, IDS};
@@ -204,11 +255,7 @@ static void encode_hybrid(CitronHybrid *h, int rows) {
         [enc setBuffer:h->scratch offset:(probe ? INPUT : OUT) * 4 atIndex:0];
         [enc setBuffer:h->mailbox offset:MAIL_OUTPUT * 4 atIndex:1];
         [enc dispatchThreads:MTLSizeMake(2048 * (probe ? 1 : h->count), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc setComputePipelineState:h->signal];
-        [enc setBuffer:h->mailbox offset:0 atIndex:0];
-        [enc setBuffer:h->scratch offset:0 atIndex:1];
-        [enc setBytes:&seq length:4 atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        signal_output(h, enc, seq);
     }
     [enc endEncoding];
     [h->command commit];
@@ -224,8 +271,7 @@ void citron_hybrid_send(void *hybrid, unsigned seq, const float *input, const fl
     atomic_store((atomic_uint *)mail, seq);
 }
 
-int citron_hybrid_receive(void *hybrid, unsigned seq, float *output) {
-    CitronHybrid *h = (__bridge CitronHybrid *)hybrid;
+static int wait_output(CitronHybrid *h, unsigned seq) {
     if (h->failed)
         return 0;
     float *mail = h->mailbox.contents;
@@ -239,13 +285,44 @@ int citron_hybrid_receive(void *hybrid, unsigned seq, float *output) {
             return 0;
         }
     }
+    return 1;
+}
+
+int citron_hybrid_receive(void *hybrid, unsigned seq, float *output) {
+    CitronHybrid *h = (__bridge CitronHybrid *)hybrid;
+    if (!wait_output(h, seq))
+        return 0;
+    const float *mail = h->mailbox.contents;
     memcpy(output, mail + MAIL_OUTPUT, h->count * 2048 * 4);
     return 1;
 }
 
-void citron_hybrid_begin(void *hybrid, int rows) {
+int citron_hybrid_attention(void *hybrid, unsigned layer, const CitronAttentionRow *input) {
+    CitronHybrid *h = (__bridge CitronHybrid *)hybrid;
+    if (h->failed)
+        return 0;
+    float *mail = h->mailbox.contents;
+    float *queries = mail + MAIL_INPUT, *selected = queries + h->rows * 4096;
+    for (int r = 0; r < h->rows; r++) {
+        memcpy(queries + r * 4096, input[r].query, 4096 * 4);
+        int pools = (h->pos + r) / 4 + 1;
+        memcpy(selected + r * 513, input[r].selected, (pools < 513 ? pools : 513) * 4);
+    }
+    // Only past KV is immutable for the duration of this command buffer.
+    // Publish the rows just written by the CPU along with the queries.
+    const float *kv = (const float *)h->arena.contents + h->layer[layer].kv_offset;
+    memcpy(selected + h->rows * 513, kv + h->pos * 272, h->rows * 272 * 4);
+    atomic_store((atomic_uint *)mail, ATTENTION_SEQ + layer);
+    if (!wait_output(h, ATTENTION_SEQ + layer))
+        return 0;
+    for (int r = 0; r < h->rows; r++)
+        memcpy(input[r].output, mail + MAIL_OUTPUT + r * 4096, 4096 * 4);
+    return 1;
+}
+
+void citron_hybrid_begin(void *hybrid, int rows, int pos, int quantize) {
     @autoreleasepool {
-        encode_hybrid((__bridge CitronHybrid *)hybrid, rows);
+        encode_hybrid((__bridge CitronHybrid *)hybrid, rows, pos, quantize);
     }
 }
 
@@ -284,12 +361,20 @@ void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *lay
         CitronHybrid *h = [CitronHybrid new];
         h->queue = d.queue;
         h->weights = d.weights;
-        h->scratch = [d.device newBufferWithLength:(OUT + count * 2048) * 4 options:MTLResourceStorageModeShared];
-        h->mailbox = [d.device newBufferWithLength:(MAIL_OUTPUT + count * 2048) * 4 options:MTLResourceStorageModeShared];
+        h->arena = d.arena;
+        h->scratch = [d.device newBufferWithLength:(PARTIAL + 2 * PARTS * 4096) * 4 options:MTLResourceStorageModeShared];
+        h->mailbox = [d.device newBufferWithLength:(MAIL_OUTPUT + 8 * 2048) * 4 options:MTLResourceStorageModeShared];
         h->acquire = hybrid_pipeline(lib, nil, "acquire_input");
         h->publish = hybrid_pipeline(lib, nil, "return_output");
         h->signal = hybrid_pipeline(lib, nil, "release_output");
         if (!h->scratch || !h->mailbox || h->acquire.maxTotalThreadsPerThreadgroup < 512 || !h->publish || !h->signal)
+            return NULL;
+        h->quantize = hybrid_pipeline(lib, nil, "quantize_queries");
+        h->qk = hybrid_pipeline(lib, nil, "hybrid_qk");
+        h->softmax = hybrid_pipeline(lib, nil, "hybrid_softmax");
+        h->attend = hybrid_pipeline(lib, nil, "hybrid_attend");
+        h->reduce = hybrid_pipeline(lib, nil, "hybrid_reduce");
+        if (!h->quantize || !h->qk || !h->softmax || !h->attend || !h->reduce)
             return NULL;
         // The integer kernels share names with the float prefill kernels.
         NSMutableDictionary *cache = [NSMutableDictionary dictionary];
@@ -303,7 +388,7 @@ void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *lay
         // Exercise both directions and mailbox reuse before trusting this compiler/device.
         h->count = 1;
         float x[2048], y[2048], id = 0;
-        encode_hybrid(h, 0);
+        encode_hybrid(h, 0, 0, 0);
         int valid = 1;
         for (unsigned seq = 1; seq <= 3; seq++) {
             for (int i = 0; i < 2048; i++)

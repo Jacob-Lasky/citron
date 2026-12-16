@@ -13,6 +13,7 @@ module Citron
           # Keep Q4_K scales in float when shifting the high nibble.
           .gsub("xb->d / 16.h", "float(xb->d) / 16.f")
           .sub('#include "ggml-common.h"') { File.read("#{src}/ggml-common.h") } +
+        File.read(File.expand_path('../../shaders/attention.metal', __dir__)) + "\n" +
         File.read(File.expand_path('../../shaders/qwen4.metal', __dir__)) + "\n" +
         File.read(File.expand_path('../../shaders/experts-q8.metal',__dir__))
     end
@@ -21,7 +22,8 @@ module Citron
       source = File.read(File.expand_path('../../shaders/hybrid.metal',__dir__))
       common = File.read(File.expand_path('../../deps/llama.cpp/ggml/src/ggml-common.h',__dir__))
       kernels = File.read(File.expand_path('../../shaders/experts-q8.metal',__dir__))
-      source+"\n"+kernels.sub('#include "ggml-common.h"') { common }
+      source.sub('#include "experts-q8.metal"') { kernels.sub('#include "ggml-common.h"') { common } }
+            .sub('#include "attention.metal"') { File.read(File.expand_path('../../shaders/attention.metal',__dir__)) }
     end
 
     VOCAB = 248320

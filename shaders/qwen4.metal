@@ -564,13 +564,6 @@ kernel void select_pools(device float *a [[buffer(1)]], constant uint *p [[buffe
     if(!lane) out[512]=n;
 }
 
-inline uint visible(uint len) { return min(len/4,512u)*4+len%4; }
-inline uint attend_pos(device uint *selected,uint i) { return selected[i/4]*4+i%4; }
-
-// On Apple GPUs, each lane owns two adjacent columns of an 8x8
-// fragment. Use the same coordinates as ggml's mul_mv_mma kernels.
-inline ushort frag_m(ushort l) { return ((l/4)&4)+((l/2)%4); }
-inline ushort frag_n(ushort l) { return ((l/4)&2)*2+(l%2)*2; }
 // Score 16 prompt positions against 16 pools. Keep each query head's
 // ReLU separate. Only the final sum reaches the selection workspace.
 OP(pool_matrix) {
@@ -603,23 +596,9 @@ OP(pool_matrix) {
 }
 
 OP(qk) {
-    uint h=row%2, j=(row/2)*8, len=visible(b.pos+t+1);
-    if(j>=len) return;
-    uint pos=attend_pos((device uint *)(a+p[1])+t*513,min(j+frag_m(lane),len-1));
-    device block_q8_0 *k=(device block_q8_0 *)(a+p[2])+pos*32+h*8;
-    device float *q=a+p[0]+t*4096+h*2048;
-    simdgroup_float8x8 sum=make_filled_simdgroup_matrix<float,8>(0.f);
-    for(ushort i=0;i<8;i++) {
-        float d=k[i].d;
-        for(ushort u=0;u<4;u++) {
-            simdgroup_float8x8 key, query;
-            for(ushort f=0;f<2;f++) key.thread_elements()[f]=d*k[i].qs[u*8+frag_n(lane)+f];
-            simdgroup_load(query,q+32*i+8*u,256,0,true);
-            simdgroup_multiply_accumulate(sum,key,query,sum);
-        }
-    }
-    for(ushort f=0;f<2;f++) sum.thread_elements()[f]*=0.0625f;
-    simdgroup_store(sum,a+p[3]+(16*t+h*8)*2056+j,2056,0,true);
+    device const block_q8_0 *kv=(device const block_q8_0 *)(a+p[2]);
+    attention_qk(a+p[0]+t*4096,(device uint *)(a+p[1])+t*513,{kv,kv,0},
+                 a+p[3]+t*16*2056,visible(b.pos+t+1),row,lane);
 }
 OP(softmax) {
     uint len=visible(b.pos+t+1);
@@ -634,22 +613,9 @@ OP(softmax) {
     for(uint i=lane;i<len;i+=32) v[i]/=sum;
 }
 OP(attend) {
-    uint part=row/16, h=(row%16)/8, len=visible(b.pos+t+1);
-    device block_q8_0 *v=(device block_q8_0 *)(a+p[2])+16+h*8+row%8;
-    simdgroup_float8x8 sums[4];
-    for(ushort u=0;u<4;u++) sums[u]=make_filled_simdgroup_matrix<float,8>(0.f);
-    for(uint j=part*8;j<len;j+=8*p[4]) {
-        uint pos=attend_pos((device uint *)(a+p[1])+t*513,min(j+frag_m(lane),len-1));
-        simdgroup_float8x8 prob;
-        simdgroup_load(prob,a+p[0]+(16*t+h*8)*2056+j,2056);
-        float d=v[pos*32].d;
-        for(ushort u=0;u<4;u++) {
-            simdgroup_float8x8 val;
-            for(ushort f=0;f<2;f++) val.thread_elements()[f]=d*v[pos*32].qs[u*8+frag_n(lane)+f];
-            simdgroup_multiply_accumulate(sums[u],prob,val,sums[u]);
-        }
-    }
-    for(ushort u=0;u<4;u++) simdgroup_store(sums[u],a+p[3]+(t*p[4]+part)*4096+h*2048+(row%8)*32+u*8,256);
+    device const block_q8_0 *kv=(device const block_q8_0 *)(a+p[2]);
+    attention_values(a+p[0]+t*16*2056,(device uint *)(a+p[1])+t*513,{kv,kv,0},
+                     a+p[3]+t*p[4]*4096,p[4],visible(b.pos+t+1),row,lane);
 }
 
 OP(attention_gate) {

@@ -80,6 +80,7 @@ begin
   end
   puts "#{prompt.size} prompt tokens, #{n} steps, eight CPU workers, MTP #{mtp ? 'on for generation only' : 'off'}"
   paired = counts.to_h { |g| [g,[]] }
+  hybrid_tokens = nil
   results = counts.to_h { |g| [g,[]] }
   (counts+counts.reverse).each do |g|
     abort "unsupported split #{g}" unless dev.enable_metal_experts(g,source)
@@ -96,7 +97,10 @@ begin
     if mtp
       target.instance_variable_set(:@mtp,false)
       abort 'no verifier calls' if verification.empty?
-      abort 'MTP output differs from CPU reference' if tokens!=ids.drop(1).first(generated)
+      # Metal attention can change greedy choices. All nonzero splits
+      # use the same attention arithmetic and must agree with each other.
+      expected = g.zero? ? ids.drop(1).first(generated) : (hybrid_tokens ||= tokens)
+      abort "inconsistent MTP output for split #{g}" if tokens!=expected
       paired[g].concat(verification)
     end
     target.rewind(prompt.size-1,saved)

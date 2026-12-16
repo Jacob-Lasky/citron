@@ -255,33 +255,33 @@ class CPUDeviceTest < Minitest::Test
     end
     [:group,:sdot].each do |mode|
       dev.attention_mode = mode
-      target.rewind(prompt.size,initial)
-      expected = [anchor]
-      13.times { expected << target.step(expected.last).unpack1('L') }
-      expected_state = fingerprint.call
-      following = target.step(expected.last)
-      [:accept,:reject,:natural].each do |trial|
+      # Compare MTP against single-row decode with the same attention
+      # arithmetic. Both hybrid splits must also agree on every verifier logit.
+      hybrid_rows = {}
+      [0,4,8].each do |count|
+        break if count>0 && !dev.enable_metal_experts(count,MetalGraph.expert_source)
         target.rewind(prompt.size,initial)
-        proposal = case trial
-                   when :accept then ->(pos) { expected[pos-prompt.size+1] }
-                   when :reject then ->(pos) { (expected[pos-prompt.size+1]+1)%MetalGraph::VOCAB }
-                   end
-        run = lambda do
+        expected = [anchor]
+        13.times { expected << target.step(expected.last).unpack1('L') }
+        expected_state = fingerprint.call
+        following = target.step(expected.last)
+        [:accept,:reject,:natural].each do |trial|
+          target.rewind(prompt.size,initial)
+          proposal = case trial
+                     when :accept then ->(pos) { expected[pos-prompt.size+1] }
+                     when :reject then ->(pos) { (expected[pos-prompt.size+1]+1)%MetalGraph::VOCAB }
+                     end
           verified.clear
           result = []
           target.decode(vocab,anchor,expected.size,sampling,Random.new(7),7) { |id| result << id }
           assert_equal expected,result
           assert_equal expected_state,fingerprint.call
           assert_equal following,target.step(result.last)
-          verified.dup
+          hybrid_rows[trial] = verified.dup if count==4
+          assert_equal hybrid_rows.fetch(trial),verified if count==8
+          assert_equal count,dev.metal_experts
         end
-        cpu_rows = run.call
-        if dev.enable_metal_experts(4,MetalGraph.expert_source)
-          target.rewind(prompt.size,initial)
-          assert_equal cpu_rows,run.call
-          assert_equal 4,dev.metal_experts
-          dev.enable_metal_experts(0,nil)
-        end
+        dev.enable_metal_experts(0,nil) if count>0
       end
     end
   ensure
