@@ -111,7 +111,26 @@ static inline float32x2_t iq2_xxs_pair(const block_iq2_xxs *g, const block_iq2_x
         }                                                                                                              \
     }
 IQ_MATVEC(iq2_xs)
-IQ_MATVEC(iq2_xxs)
+
+static void iq2_xxs_matvec(int rows, int blocks, const block_iq2_xxs *restrict w, const block_q8_K *restrict x,
+                           float *restrict out, const int8x8_t *table) {
+    // The 512-column down projection has two blocks per row. Pair adjacent
+    // rows just as we pair gate and up, reusing x in the same block order.
+    if (blocks == 2) {
+        for (; rows >= 2; rows -= 2, w += 4, out += 2) {
+            float32x2_t sum = {0};
+            for (int b = 0; b < 2; b++)
+                sum = iq2_xxs_pair(w + b, w + 2 + b, x + b, sum, table);
+            vst1_f32(out, sum);
+        }
+    }
+    for (int r = 0; r < rows; r++) {
+        float sum = 0;
+        for (int b = 0; b < blocks; b++)
+            sum = iq2_xxs_block(w++, x + b, sum, table);
+        out[r] = sum;
+    }
+}
 
 // IQ1 uses a ternary grid and a signed 1/8 correction. Store both cases
 // exactly in 32 KiB, with a common factor of 1/8 outside the integer sum.
