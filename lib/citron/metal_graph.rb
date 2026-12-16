@@ -173,6 +173,13 @@ module Citron
       ops
     end
 
+    # Only completed groups of four have pooled keys. The partial group is
+    # in the recurrent snapshot. Include the MTP layer when present.
+    def kv_ranges(tokens)
+      raise RangeError, 'invalid KV length' unless tokens.between?(0,@capacity)
+      @cache.compact.flat_map { |kv,keys| [[kv*4,tokens*272*4],[keys*4,tokens/4*64*4]] }
+    end
+
     private
 
     def layer(i,cache_only:false,row:0)

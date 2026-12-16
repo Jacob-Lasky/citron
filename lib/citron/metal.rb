@@ -88,6 +88,20 @@ module Citron
 
     def snapshot = [@device.read(0,@state_bytes),@embedding.checkpoint]
 
+    def kv_bytes(tokens) = @graph.kv_ranges(tokens).sum(&:last)
+
+    # A parked session packs layers consecutively. When rewinding, read only
+    # the prefix of each layer but advance by its original length on disk.
+    def transfer_kv(tokens, io, stored_tokens = nil)
+      pos = 0
+      ranges = @graph.kv_ranges(tokens)
+      stored = stored_tokens ? @graph.kv_ranges(stored_tokens) : ranges
+      ranges.each_with_index do |(offset,bytes),i|
+        @gpu.transfer(io.fileno, pos, offset, bytes, !!stored_tokens) if bytes > 0
+        pos += stored[i].last
+      end
+    end
+
     def rewind(n,saved)
       raise ArgumentError, 'missing Metal checkpoint' if n>0 && !saved
       state,history = saved
