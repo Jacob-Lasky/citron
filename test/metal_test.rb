@@ -219,6 +219,35 @@ end
 class MetalGenerationTest < Minitest::Test
   include Citron
 
+  def test_park_and_restore_partial_and_full_session
+    path = ENV['CITRON_METAL_MODEL']
+    skip unless path && defined?(MetalDevice)
+    require_relative '../lib/citron/prompt_cache'
+    sampling = Sampling.new(temperature:0)
+    cache = PromptCache.new(GGUF.new(path),nil,4096,metal:true,mtp:true,sessions:2)
+    warm = lambda do |key,ids|
+      cache.generate(ids,0,sampling:sampling,seed:1,reuse:true,key:key)
+      cache.cached_tokens
+    end
+    # Leave a partial group after the sparse attention cutoff. B overwrites
+    # all of A's rows, including the MTP layer and the pooled indexer keys.
+    a = Array.new(2063) { |i| 13+i%351 }
+    b = Array.new(2080) { |i| 87+i%257 }
+    assert_equal 0,warm.call('a',a+[1])
+    target = cache.instance_variable_get(:@target)
+    expected = [1,2,3,4].map { |id| target.step(id) }
+    assert_equal 0,warm.call('b',b+[7])
+    # The rewritten tail restores the checkpoint, skipping four rows
+    # per KV layer. The next switch restores the live end of A.
+    assert_equal a.size,warm.call('a',a+[9])
+    assert_equal expected.first(3),[1,2,3].map { |id| target.step(id) }
+    assert_equal b.size,warm.call('b',b+[7])
+    assert_equal a.size+3,warm.call('a',a+[1,2,3,4])
+    assert_equal expected.last,target.step(4)
+  ensure
+    cache&.close
+  end
+
   def test_chunking_and_rewind
     path = ENV['CITRON_METAL_MODEL']
     skip unless path && defined?(MetalDevice)

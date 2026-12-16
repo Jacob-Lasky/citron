@@ -62,7 +62,7 @@ parser = OptionParser.new do |opts|
   opts.on('--repetition-penalty N', '--repetition-penaly N', Float, 'Repetition penalty for recent tokens (default 1)') { |v| request_defaults[:repetition_penalty] = v }
   opts.separator ''
   opts.separator 'Server options (--listen)'
-  opts.on('--cache-sessions N', Integer, "Cached sessions including the active one (default #{metal ? 1 : 4})") do |v|
+  opts.on('--cache-sessions N', Integer, 'Cached sessions including the active one (default 4)') do |v|
     raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
     server_options[:cache_sessions] = v
   end

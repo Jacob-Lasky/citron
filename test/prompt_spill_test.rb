@@ -9,10 +9,103 @@ class PromptSpillTest < Minitest::Test
     def snapshot = [format('%032d',position), "history #{position}"]
   end
 
-  def cache
-    c = Citron::PromptCache.new(nil, nil, 1 << 20, sessions: 1, metal: true)
-    c.instance_variable_set(:@target, Target.new)
+  class SessionTarget
+    attr_reader :tokens
+    attr_writer :sampling
+    def initialize
+      @tokens, @rows = [], []
+    end
+    def position = @tokens.size
+    def state_bytes = 16
+    def kv_bytes(n) = n*8
+    def snapshot = [[position,@tokens.sum].pack('Q2'),@tokens.last]
+
+    def prefill(ids)
+      pos = position
+      @rows[pos,ids.size] = ids
+      @tokens.concat(ids)
+      yield pos,ids.size
+    end
+
+    def rewind(n,saved)
+      @tokens.slice!(n..)
+      raise 'wrong KV' unless @tokens == @rows.first(n)
+      raise 'wrong checkpoint' unless n.zero? || saved == snapshot
+    end
+
+    def transfer_kv(n,io,stored_tokens=nil)
+      raise 'unexpected named file' if File.exist?(io.path)
+      if stored_tokens
+        raise 'wrong size' unless io.size == kv_bytes(stored_tokens)
+        @rows = io.pread(kv_bytes(n),0).unpack('Q*')
+      else
+        io.pwrite(@rows.first(n).pack('Q*'),0)
+      end
+    end
+  end
+
+  def cache(target = SessionTarget.new, sessions:4, ram_mib:8192)
+    c = Citron::PromptCache.new(nil,nil,1 << 20,sessions:sessions,metal:true,ram_mib:ram_mib)
+    c.instance_variable_set(:@target,target)
     c
+  end
+
+  def warm(c,key,ids)
+    c.generate(ids,0,sampling:Citron::Sampling.new,seed:1,reuse:true,key:key)
+    c.cached_tokens
+  end
+
+  def test_live_session_rewinds_and_extends_without_spilling_kv
+    target = SessionTarget.new
+    def target.transfer_kv(*) = raise('unexpected KV transfer')
+    c = cache(target)
+    assert_equal 0,warm(c,'a',[1,2,3])
+    target.prefill([3,4,5]) {} # Simulate decoding past the prompt checkpoint.
+    assert_equal 2,warm(c,'a',[1,2,3,4,6,7])
+    assert_equal 5,warm(c,'a',[1,2,3,4,6,7,8])
+  ensure
+    c&.close
+  end
+
+  def test_metal_session_eviction_and_close
+    c = cache(sessions:3)
+    %w[a b c].each { |k| assert_equal 0,warm(c,k,[1,k.ord,3]) }
+    parked = c.instance_variable_get(:@parked)
+    a,b = parked.map(&:kv)
+    assert_equal 2,warm(c,'a',[1,97,4])
+    assert a.closed?
+    refute b.closed?
+    assert_equal 0,warm(c,'d',[5,6,7])
+    assert b.closed?
+    assert_equal 0,warm(c,'b',[1,98,3])
+    files = parked.map(&:kv)
+    c.close
+    assert files.all?(&:closed?)
+  end
+
+  def test_shared_checkpoint_survives_unkeyed_branch
+    c = cache(sessions:2)
+    a = Array.new(20000,1)
+    b = Array.new(20000,2)
+    b[0,9000] = a.first(9000)
+    assert_equal 0,warm(c,nil,a)
+    assert_equal 8192,warm(c,nil,b)
+    assert_equal 19999,warm(c,nil,a)
+    assert_equal 19999,warm(c,nil,b)
+    assert_equal 8192,warm(c,nil,a.first(10000))
+  ensure
+    c&.close
+  end
+
+  def test_parked_kv_counts_toward_budget
+    c = cache(ram_mib:1)
+    ids = Array.new(40000,1)
+    %w[a b c].each { |k| assert_equal 0,warm(c,k,ids) }
+    assert_equal ['b'],c.instance_variable_get(:@parked).map(&:key)
+    assert_equal 39999,warm(c,'b',ids)
+    assert_equal 0,warm(c,'a',ids)
+  ensure
+    c&.close
   end
 
   def test_file_is_unlinked_and_slots_are_reused
@@ -29,8 +122,8 @@ class PromptSpillTest < Minitest::Test
   end
 
   def test_checkpoints_round_trip_through_the_file
-    c = cache
-    target = c.instance_variable_get(:@target)
+    target = Target.new
+    c = cache(target)
     [8192, 16384, 20000].each do |pos|
       target.position = pos
       c.send(:checkpoint, pos)

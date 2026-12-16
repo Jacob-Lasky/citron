@@ -18,7 +18,7 @@ Features:
 - Contexts up to 256K, about 0.7 GiB more per 64K.
 - INT8 attention on the CPU by default (`--cpu-attention fp32` to disable).
 - MTP with `--mtp`.
-- Prompts are cached on disk.
+- The server caches up to four sessions by default (`--cache-sessions`) and runs one generation at a time. Prompt checkpoints and inactive sessions use temporary files.
 
 For the full set of benchmarks on MacBook Pro, see [benchmark-macbook.md](benchmark-macbook.md).
 

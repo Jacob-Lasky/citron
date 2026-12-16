@@ -106,9 +106,7 @@ module Citron
                    reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
       if defined?(MetalDevice)
         raise ArgumentError, 'Metal context must be 1..262144' unless context_size.between?(1,262144)
-        raise ArgumentError, 'Metal supports one active session' if cache_sessions && cache_sessions!=1
         raise ArgumentError, 'Metal supports the standard target only' if draft || looped || langfix || gpu_index || mmproj
-        cache_sessions = 1
       elsif mtp
         raise ArgumentError, "MTP requires Metal"
       end

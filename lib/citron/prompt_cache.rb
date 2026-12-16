@@ -6,22 +6,42 @@ module Citron
   # it is opened: they cost disk space instead of memory, and the space is
   # freed whenever the process exits. The page cache keeps recent ones warm.
   class SpillFile
-    def initialize(slot_bytes)
+    def self.open
       path = File.join(Dir.tmpdir,"citron-#{Process.pid}-#{Random.rand(1<<32).to_s(16)}")
-      @io = File.open(path,File::RDWR|File::CREAT|File::EXCL,0600)
+      io = File.open(path,File::RDWR|File::CREAT|File::EXCL,0600)
       File.unlink(path)
-      @slot, @free, @used = slot_bytes, [], 0
+      io
+    rescue SystemCallError
+      io&.close
+      raise
+    end
+
+    def initialize(slot_bytes)
+      @io = self.class.open
+      @slot, @free, @refs = slot_bytes, [], []
     end
 
     def store(data)
       raise ArgumentError, 'checkpoint larger than its slot' if data.bytesize > @slot
-      index = @free.pop || (@used += 1) - 1
-      @io.pwrite(data,index*@slot)
+      index = @free.last || @refs.size
+      raise IOError, 'short checkpoint write' unless @io.pwrite(data,index*@slot) == data.bytesize
+      @free.pop
+      @refs[index] = 1
       index
     end
 
-    def load(index,bytes) = @io.pread(bytes,index*@slot)
-    def release(index) = @free << index
+    def load(index,bytes)
+      data = @io.pread(bytes,index*@slot)
+      raise IOError, 'short checkpoint read' unless data.bytesize == bytes
+      data
+    end
+
+    # An unkeyed fork may still use a checkpoint held by the parked branch.
+    def retain(index) = @refs[index] += 1
+    def release(index)
+      @refs[index] -= 1
+      @free << index if @refs[index].zero?
+    end
     def close = @io.close
   end
 
@@ -35,6 +55,7 @@ module Citron
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    images: nil, metal: false, mtp: false, cpu_threads: nil, cpu_attention: :int8)
+      raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       @images = images
       @metal, @mtp, @cpu_threads, @cpu_attention = metal, mtp, cpu_threads, cpu_attention
       @looped = Weights.loop_adapter(looped) if looped
@@ -46,7 +67,7 @@ module Citron
     end
 
     def close
-      @parked.clear
+      trim_parked(0,0)
       release_graph
       @spill&.close
     end
@@ -72,6 +93,15 @@ module Citron
       target, draft = entry
       return [target,draft] unless @spill && target
       [[@spill.load(target.first,@target.state_bytes),target.last],draft]
+    end
+
+    private def snapshot
+      target = @target.snapshot
+      if @metal
+        @spill ||= SpillFile.new(@target.state_bytes)
+        target = [@spill.store(target.first),target.last]
+      end
+      [target,@drafter&.snapshot]
     end
 
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
@@ -196,17 +226,7 @@ module Citron
       end
       if best
         @parked.delete_if { |entry| entry.equal?(best) }
-        park unless key && key == @key
-        @target.transfer_kv(position,best.kv)
-        @target.tokens.replace(best.tokens.first(position))
-        target_state,draft_state = if position == best.tokens.size
-                                     [best.target,best.draft]
-                                   else
-                                     best.checkpoints.fetch(position)
-                                   end
-        @target.rewind(position,target_state)
-        @drafter&.rewind(draft_state)
-        @checkpoints = best.checkpoints.select { |n,_| n <= position }
+        resume(best,position)
       elsif !live.empty? && (key != @key || (reuse && !key && active*2 < live.size))
         park
       end
@@ -217,11 +237,37 @@ module Citron
       position
     end
 
+    def resume(entry,position)
+      park unless entry.key && entry.key == @key
+      if @metal
+        @target.transfer_kv(position,entry.kv,entry.tokens.size)
+      else
+        @target.transfer_kv(position,entry.kv)
+      end
+      @target.tokens.replace(entry.tokens.first(position))
+      state = position == entry.tokens.size ? [entry.target,entry.draft] : entry.checkpoints.fetch(position)
+      target,draft = saved_state(state)
+      @target.rewind(position,target)
+      @drafter&.rewind(draft)
+      self.checkpoints = {}
+      @checkpoints = entry.checkpoints.select { |n,_| n <= position }
+      @checkpoints.each_value { |t,_| @spill.retain(t.first) } if @metal
+    ensure
+      discard(entry)
+    end
+
     def state_bytes = @target.state_bytes + (@drafter&.state_bytes || 0)
     def parked_bytes = @parked.sum(&:bytes)
 
+    def discard(entry)
+      return unless @metal
+      entry.kv.close
+      @spill.release(entry.target.first)
+      entry.checkpoints.each_value { |target,_| @spill.release(target.first) }
+    end
+
     def trim_parked(count, reserved_bytes)
-      @parked.shift while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > @budget)
+      discard(@parked.shift) while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > @budget)
     end
 
     def park(max_entries = @session_limit-1)
@@ -229,13 +275,37 @@ module Citron
       return if tokens.empty? || max_entries.zero?
       bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8
       return if bytes > @budget
-      @parked.delete_if { |entry| entry.key == @key } if @key
+      if @key && (old = @parked.find { |entry| entry.key == @key })
+        @parked.delete(old)
+        discard(old)
+      end
       points = @checkpoints.dup
+      # A prefill-only request already saved the live end of the sequence.
+      tip = points.delete(tokens.size) if @metal
       points.shift until points.empty? || bytes + points.size*state_bytes <= @budget
       bytes += points.size*state_bytes
       trim_parked(max_entries-1, bytes)
-      @parked << Parked.new(@key,tokens.dup,@target.transfer_kv(tokens.size),@target.snapshot,
-                            @drafter&.snapshot,points,bytes)
+      if @metal
+        kv = SpillFile.open
+        begin
+          @target.transfer_kv(tokens.size,kv)
+          if tip
+            target,draft = tip
+            @spill.retain(target.first)
+            points[tokens.size] = tip
+          else
+            target,draft = snapshot
+          end
+          points.each_value { |state,_| @spill.retain(state.first) }
+        rescue StandardError
+          kv.close
+          raise
+        end
+      else
+        kv = @target.transfer_kv(tokens.size)
+        target,draft = snapshot
+      end
+      @parked << Parked.new(@key,tokens.dup,kv,target,draft,points,bytes)
     end
 
     def checkpoint(position)
@@ -248,12 +318,7 @@ module Citron
       kept.shift while !kept.empty? && (kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + parked_bytes > @budget)
       self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
-      target = @target.snapshot
-      if @metal
-        @spill ||= SpillFile.new(@target.state_bytes)
-        target = [@spill.store(target.first),target.last]
-      end
-      @checkpoints[position] = [target,@drafter&.snapshot]
+      @checkpoints[position] = snapshot
     end
   end
 end
