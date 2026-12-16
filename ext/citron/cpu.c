@@ -1114,7 +1114,7 @@ static void execute(CPU *d, int id) {
     }
 }
 
-// Keep workers alive for a whole session. Sleep between calls.
+// The caller runs worker 0. Keep the other workers alive between calls.
 static void *worker_main(void *arg) {
     Worker *w = arg;
     CPU *d = w->cpu;
@@ -1130,9 +1130,7 @@ static void *worker_main(void *arg) {
         pthread_mutex_unlock(&d->lock);
         execute(d, w->id);
         pthread_mutex_lock(&d->lock);
-        if (!w->id && d->failed_at && d->schedule == HELPERS)
-            pthread_cond_broadcast(&d->branch);
-        if (++d->done == d->nt)
+        if (++d->done == d->created)
             pthread_cond_signal(&d->finish);
     }
     pthread_mutex_unlock(&d->lock);
@@ -1163,7 +1161,14 @@ static void *forward(void *arg) {
     d->done = 0;
     d->generation++;
     pthread_cond_broadcast(&d->start);
-    while (d->done < d->nt)
+    pthread_mutex_unlock(&d->lock);
+
+    execute(d, 0);
+
+    pthread_mutex_lock(&d->lock);
+    if (d->failed_at && d->schedule == HELPERS)
+        pthread_cond_broadcast(&d->branch);
+    while (d->done < d->created)
         pthread_cond_wait(&d->finish, &d->lock);
     pthread_mutex_unlock(&d->lock);
     if (d->offload && !citron_hybrid_end(d->hybrid))
@@ -1179,7 +1184,7 @@ static void release(void *ptr) {
     d->stop = 1;
     pthread_cond_broadcast(&d->start);
     pthread_mutex_unlock(&d->lock);
-    for (int i = 0; i < d->created; i++)
+    for (int i = 1; i <= d->created; i++)
         pthread_join(d->workers[i].thread, NULL);
     pthread_cond_destroy(&d->branch);
     pthread_cond_destroy(&d->start);
@@ -1364,7 +1369,7 @@ static void start_device(CPU *d, VALUE commands) {
     }
     if (d->nt == 1 || !d->split_layers)
         d->schedule = SERIAL;
-    for (int i = 0; i < d->nt; i++) {
+    for (int i = 1; i < d->nt; i++) {
         Worker *w = d->workers + i;
         w->cpu = d;
         w->id = i;
