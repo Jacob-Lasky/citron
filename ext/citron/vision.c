@@ -41,6 +41,7 @@ static void free_bitmap(struct mtmd_helper_bitmap_wrapper *w) {
 static VALUE vision_open(VALUE self, VALUE path, VALUE vocab, VALUE width, VALUE threads) {
     struct mtmd_context_params params = mtmd_context_params_default();
     params.use_gpu = false;
+    params.use_mmap = true;
     params.n_threads = NUM2INT(threads);
     params.print_timings = false;
     params.warmup = false;

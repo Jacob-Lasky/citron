@@ -1,6 +1,6 @@
 [submodule "llama.cpp"]
 	path = deps/llama.cpp
-	url = https://github.com/ggml-org/llama.cpp.git
+	url = https://github.com/kazuho/llama.cpp.git
 [submodule "deps/qwen4-langfix"]
 	path = deps/qwen4-langfix
 	url = https://github.com/yi-sudo/qwen4-langfix.git
