@@ -2,7 +2,8 @@
 #import <Metal/Metal.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include "bindings.h"
+#include "hybrid.h"
+#include <stdatomic.h>
 #include <ruby/thread.h>
 #ifdef __ARM_NEON
 #include <arm_neon.h>
@@ -146,6 +147,181 @@ void citron_metal_memory(VALUE self, void **weights, size_t *weight_bytes, void 
     *weight_bytes = d.weights.length;
     *arena = d.arena.contents;
     *arena_bytes = d.arena.length;
+}
+
+// Hybrid decode uses a single command buffer for all 40 layers. The only
+// storage touched concurrently by both processors is the mailbox.
+@interface CitronHybrid : NSObject {
+  @public
+    id<MTLCommandQueue> queue;
+    id<MTLCommandBuffer> command;
+    id<MTLBuffer> weights, scratch, mailbox;
+    id<MTLComputePipelineState> acquire, publish, signal;
+    id<MTLComputePipelineState> gate[40], down[40];
+    CitronExpertLayer layer[40];
+    int count, failed;
+}
+@end
+@implementation CitronHybrid
+@end
+
+enum { INPUT = 4, IDS = INPUT + 2048, MID = 2112, OUT = MID + 8 * 512, MAIL_INPUT = 64, MAIL_OUTPUT = 2176 };
+
+// Verification executes the anchor and proposed row consecutively at
+// each layer. Each has its own expert IDs and mailbox sequence number.
+static void encode_hybrid(CitronHybrid *h, int rows) {
+    int probe = rows == 0;
+    h->failed = 0;
+    memset(h->mailbox.contents, 0, MAIL_INPUT * sizeof(float));
+    memset(h->scratch.contents, 0, INPUT * sizeof(float));
+    h->command = [h->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [h->command computeCommandEncoder];
+    uint32_t steps = probe ? 3 : 40 * rows;
+    for (uint32_t seq = 1; seq <= steps; seq++) {
+        [enc setComputePipelineState:h->acquire];
+        [enc setBuffer:h->mailbox offset:0 atIndex:0];
+        [enc setBuffer:h->mailbox offset:MAIL_INPUT * 4 atIndex:1];
+        [enc setBuffer:h->scratch offset:0 atIndex:2];
+        [enc setBytes:&seq length:4 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        if (!probe) {
+            int l = (seq - 1) / rows;
+            const CitronExpertLayer *p = h->layer + l;
+            uint32_t g[] = {p->gate_offset, p->up_offset, INPUT, MID, IDS};
+            uint32_t d[] = {p->down_offset, MID, OUT, IDS};
+            unsigned gates = !strcmp(p->gate, "moe_gate_iq1_s") ? 16 : 32;
+            unsigned downs = !strcmp(p->down, "moe_down_iq2_xxs") ? 8 : 64;
+            [enc setBuffer:h->weights offset:0 atIndex:0];
+            [enc setBuffer:h->scratch offset:0 atIndex:1];
+            [enc setComputePipelineState:h->gate[l]];
+            [enc setBytes:g length:sizeof(g) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(gates * h->count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setComputePipelineState:h->down[l]];
+            [enc setBytes:d length:sizeof(d) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(downs * h->count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        [enc setComputePipelineState:h->publish];
+        [enc setBuffer:h->scratch offset:(probe ? INPUT : OUT) * 4 atIndex:0];
+        [enc setBuffer:h->mailbox offset:MAIL_OUTPUT * 4 atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(2048 * (probe ? 1 : h->count), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc setComputePipelineState:h->signal];
+        [enc setBuffer:h->mailbox offset:0 atIndex:0];
+        [enc setBuffer:h->scratch offset:0 atIndex:1];
+        [enc setBytes:&seq length:4 atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    }
+    [enc endEncoding];
+    [h->command commit];
+}
+
+void citron_hybrid_send(void *hybrid, unsigned seq, const float *input, const float *ids) {
+    CitronHybrid *h = (__bridge CitronHybrid *)hybrid;
+    if (h->failed)
+        return;
+    float *mail = h->mailbox.contents;
+    memcpy(mail + MAIL_INPUT, input, 2048 * 4);
+    memcpy(mail + MAIL_INPUT + 2048, ids, h->count * 4);
+    atomic_store((atomic_uint *)mail, seq);
+}
+
+int citron_hybrid_receive(void *hybrid, unsigned seq, float *output) {
+    CitronHybrid *h = (__bridge CitronHybrid *)hybrid;
+    if (h->failed)
+        return 0;
+    float *mail = h->mailbox.contents;
+    atomic_uint *flags = (atomic_uint *)mail;
+    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    unsigned ack;
+    while ((ack = atomic_load(flags + 32)) != seq) {
+        if (ack == UINT32_MAX || clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start > 500000000) {
+            h->failed = 1;
+            atomic_store(flags, UINT32_MAX);
+            return 0;
+        }
+    }
+    memcpy(output, mail + MAIL_OUTPUT, h->count * 2048 * 4);
+    return 1;
+}
+
+void citron_hybrid_begin(void *hybrid, int rows) {
+    @autoreleasepool {
+        encode_hybrid((__bridge CitronHybrid *)hybrid, rows);
+    }
+}
+
+int citron_hybrid_end(void *hybrid) {
+    @autoreleasepool {
+        CitronHybrid *h = (__bridge CitronHybrid *)hybrid;
+        [h->command waitUntilCompleted];
+        int ok = !h->failed && h->command.status == MTLCommandBufferStatusCompleted;
+        h->command = nil;
+        return ok;
+    }
+}
+
+static id<MTLComputePipelineState> hybrid_pipeline(id<MTLLibrary> lib, NSMutableDictionary *cache, const char *kernel) {
+    NSString *name = [NSString stringWithUTF8String:kernel];
+    id<MTLComputePipelineState> ps = cache[name];
+    if (!ps) {
+        id<MTLFunction> fn = [lib newFunctionWithName:name];
+        if (fn)
+            ps = [lib.device newComputePipelineStateWithFunction:fn error:NULL];
+        if (ps)
+            cache[name] = ps;
+    }
+    return ps;
+}
+
+void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *layers, int count) {
+    @autoreleasepool {
+        CitronDevice *d = get_device(metal);
+        if (d.pending || !d.device.hasUnifiedMemory)
+            return NULL;
+        NSString *code = [NSString stringWithUTF8String:StringValueCStr(source)];
+        id<MTLLibrary> lib = [d.device newLibraryWithSource:code options:nil error:NULL];
+        if (!lib)
+            return NULL;
+        CitronHybrid *h = [CitronHybrid new];
+        h->queue = d.queue;
+        h->weights = d.weights;
+        h->scratch = [d.device newBufferWithLength:(OUT + count * 2048) * 4 options:MTLResourceStorageModeShared];
+        h->mailbox = [d.device newBufferWithLength:(MAIL_OUTPUT + count * 2048) * 4 options:MTLResourceStorageModeShared];
+        h->acquire = hybrid_pipeline(lib, nil, "acquire_input");
+        h->publish = hybrid_pipeline(lib, nil, "return_output");
+        h->signal = hybrid_pipeline(lib, nil, "release_output");
+        if (!h->scratch || !h->mailbox || h->acquire.maxTotalThreadsPerThreadgroup < 512 || !h->publish || !h->signal)
+            return NULL;
+        // The integer kernels share names with the float prefill kernels.
+        NSMutableDictionary *cache = [NSMutableDictionary dictionary];
+        for (int i = 0; i < 40; i++) {
+            h->layer[i] = layers[i];
+            h->gate[i] = hybrid_pipeline(lib, cache, layers[i].gate);
+            h->down[i] = hybrid_pipeline(lib, cache, layers[i].down);
+            if (!h->gate[i] || !h->down[i])
+                return NULL;
+        }
+        // Exercise both directions and mailbox reuse before trusting this compiler/device.
+        h->count = 1;
+        float x[2048], y[2048], id = 0;
+        encode_hybrid(h, 0);
+        int valid = 1;
+        for (unsigned seq = 1; seq <= 3; seq++) {
+            for (int i = 0; i < 2048; i++)
+                x[i] = seq * 2048 + i;
+            citron_hybrid_send((__bridge void *)h, seq, x, &id);
+            if (!citron_hybrid_receive((__bridge void *)h, seq, y) || memcmp(x, y, sizeof(x)))
+                valid = 0;
+        }
+        if (!citron_hybrid_end((__bridge void *)h) || !valid)
+            return NULL;
+        h->count = count;
+        return (void *)CFBridgingRetain(h);
+    }
+}
+
+void citron_hybrid_close(void *hybrid) {
+    if (hybrid)
+        CFRelease(hybrid);
 }
 
 // Convert the listed matrices to the CPU decoder's layout, which every

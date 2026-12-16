@@ -85,6 +85,10 @@ parser = OptionParser.new do |opts|
       request_defaults[:cpu_threads] = v
     end
     opts.on('--gpu-decode', 'Decode on Metal instead of the CPU') { request_defaults[:cpu_threads] = false }
+    opts.on('--gpu-experts N', Integer, 'Run N routed experts on Metal (0..8, default 0, requires at least 2 CPU threads)') do |n|
+      raise OptionParser::InvalidArgument, 'expected 0..8 GPU experts' unless n.between?(0,8)
+      request_defaults[:gpu_experts] = n
+    end
     opts.on('--cpu-attention MODE', %w[int8 fp32], 'CPU decoding attention queries: int8 (default) or fp32') do |v|
       request_defaults[:cpu_attention] = v.to_sym
     end
@@ -107,6 +111,11 @@ abort "missing required option: --model PATH\n#{parser}" unless model
 abort parser.to_s unless ARGV.empty?
 abort '--max-output-tokens must be positive' if limit && !limit.positive?
 abort '--context-size must be positive' unless context_size.positive?
+if request_defaults.fetch(:gpu_experts, 0).positive?
+  threads = request_defaults[:cpu_threads]
+  abort '--gpu-experts cannot be combined with --gpu-decode' if threads == false
+  abort '--gpu-experts requires at least 2 CPU threads' if threads && threads < 2
+end
 
 begin
   if listen

@@ -45,12 +45,15 @@ module Citron
     # cpu_attention: int8 quantizes the CPU's attention queries for SDOT
     # scoring (the default); fp32 keeps them in float.
     CPU_ATTENTION = {int8: :sdot, fp32: :group}.freeze
-    def initialize(model,capacity,batch,sampling,mtp:false,cpu_threads:nil,cpu_attention: :int8)
+    def initialize(model,capacity,batch,sampling,mtp:false,cpu_threads:nil,cpu_attention: :int8,gpu_experts:0)
+      raise ArgumentError, 'expected 0..8 GPU experts' unless gpu_experts.is_a?(Integer) && gpu_experts.between?(0,8)
+      raise ArgumentError, '--gpu-experts requires CPU decoding' if gpu_experts>0 && !cpu_threads
       if cpu_threads
         raise ArgumentError, 'CPU decoding requires ARM dot product and BF16' unless defined?(CPUDevice)
         qk = CPU_ATTENTION.fetch(cpu_attention.to_sym) { raise ArgumentError, 'expected int8 or fp32 CPU attention' }
         cpu_threads = CPUDevice.performance_cores if cpu_threads == :auto
         raise ArgumentError, 'expected 1..64 CPU threads' unless cpu_threads.between?(1,64)
+        raise ArgumentError, '--gpu-experts requires at least 2 CPU threads' if gpu_experts>0 && cpu_threads<2
       end
       @mtp, @cpu = mtp, !!cpu_threads
       @sampling, @batch, @capacity = sampling, batch, capacity
@@ -66,12 +69,18 @@ module Citron
       if @cpu
         @cpu_device = CPUDevice.attach(@gpu,capacity,cpu_threads,@graph.cpu_commands(true),@graph.cpu_commands(false).size)
         @cpu_device.attention_mode = qk
+        if gpu_experts>0 && !@cpu_device.enable_metal_experts(gpu_experts,MetalGraph.expert_source)
+          warn 'Metal expert handoff unavailable, using CPU'
+        end
         @graph.cpu_mtp(@cpu_device) if mtp
       end
       # Single-token steps, drafts and verification run here.
       @device = @cpu_device || @gpu
       backend = @cpu ? "Metal prefill, CPU decode (#{cpu_threads} threads)" : "Metal"
       backend += ", #{cpu_attention} attention" if @cpu
+      if @cpu && @cpu_device.metal_experts>0
+        backend += ", #{@cpu_device.metal_experts} Metal experts (Q8_K activations)"
+      end
       warn '%s %.3f GiB packed weights, %.1f MiB arena, 36 MiB row caches' %
         [backend,@graph.weight_bytes/1024.0**3,@graph.arena_bytes/1024.0**2]
     rescue StandardError

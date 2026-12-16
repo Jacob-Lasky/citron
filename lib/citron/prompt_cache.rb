@@ -63,12 +63,13 @@ module Citron
     attr_reader :cached_tokens
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
-                   storage: CACHE_STORAGE, images: nil, metal: false, mtp: false, cpu_threads: nil, cpu_attention: :int8)
+                   storage: CACHE_STORAGE, images: nil, metal: false, mtp: false, cpu_threads: nil, cpu_attention: :int8, gpu_experts: 0)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       @file_backed = storage == :file
       @images = images
       @metal, @mtp, @cpu_threads, @cpu_attention = metal, mtp, cpu_threads, cpu_attention
+      @gpu_experts = gpu_experts
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
@@ -196,7 +197,7 @@ module Citron
       if @metal
         require_relative 'metal'
         unless @target
-          @target = MetalTarget.new(@model,@capacity,MetalGraph::DEFAULT_BATCH,sampling,mtp:@mtp,
+          @target = MetalTarget.new(@model,@capacity,MetalGraph::DEFAULT_BATCH,sampling,mtp:@mtp,gpu_experts:@gpu_experts,
                                     cpu_threads:Generation.decode_threads(@cpu_threads),cpu_attention:@cpu_attention)
           @lifetime = Compute::Lifetime.new
           @lifetime.defer { @target.close }

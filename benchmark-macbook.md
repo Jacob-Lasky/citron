@@ -282,6 +282,97 @@ The separate-branch replay isolates the selected IQ projections (231.21 MB at 51
 
 After a 2,967-token retrieval prompt, a warm 32-step replay took 17.909 ms/token (55.84 tokens/s). Dense projections used 7.281 ms (202.70 GB/s), experts 5.282 ms (60.21 GB/s), attention 4.086 ms and everything else 1.260 ms. Scoring selected keys, softmax and value accumulation took 3.932 ms of the attention time. Pool scoring and selection took 0.080 ms, and KV updates, RoPE and gating took 0.075 ms.
 
+#### Splitting routed experts between CPU and Metal
+
+On the M4 Pro with UD-IQ1_S, eight CPU workers, INT8 attention and MTP off, four of the eight routed experts on Metal minimized median expert time in each quantization group. The shared expert stayed on the CPU. The GPU used Q8_K activations and integer dot products. The sweep covered zero through eight GPU experts on both prompts. The table shows the three closest splits in a separate 128-step comparison.
+
+| Gate and up / down | Layers | 3 GPU | 4 GPU | 5 GPU |
+|---|---|---:|---:|---:|
+| IQ1_S / IQ2_XXS | 0–23 | 66.2 / 71.5 | 60.0 / 64.0 | 69.9 / 70.5 |
+| IQ1_M / IQ2_XXS | 24–31 | 67.2 / 73.1 | 61.4 / 65.5 | 73.2 / 73.5 |
+| IQ2_XXS / IQ2_XS | 32–39 | 81.5 / 88.7 | 69.6 / 73.7 | 81.4 / 81.5 |
+
+Each pair is microseconds per layer for the 45-token and 4,096-token prompts. The diagnostic decodes full tokens with identical input IDs, averages the time from routing through both branches before the merge across each group, then takes the median over two passes in opposite order. Worker zero spent 0.6–0.8 µs per layer polling and copying the reply with three GPU experts, 3.4–9.6 µs with four and 28.3–33.9 µs with five. This interval overlaps work by other CPU threads and is already included in the table.
+
+The diagnostic now defaults to a 4,096-token inventory coding prompt and 4,096 replay steps. It also reports free generation throughput separately. To sweep all splits, run `ruby diagnostics/bench-metal-experts "$model" 4096 - 4,1,6,3,0,7,2,5,8`.
+
+#### Hybrid decode with MTP
+
+With `--mtp`, the CPU drafts one proposal and the hybrid decoder verifies both rows. Sweeping zero through eight GPU experts over 64 generated tokens again gave the lowest median expert time at four GPU experts for all three groups. Across 40 layers, the expert work for a pair took 5.27 ms after 45 prompt tokens and 5.67 ms after 4,096. Run `ruby diagnostics/bench-metal-experts --mtp "$model" 256 build/verifier/strata-code.prompt 0,3,4,5` to compare the neighboring splits on the frozen Python prompt. The per-layer times in this mode are per verifier row. The separate replay is single-row decode.
+
+The following rates are generated tokens per second with layer timing disabled. Each configuration ran four 192-token greedy continuations in rotated and reversed orders from the same prefilled checkpoint. Each timing includes the last prompt token through sampling the final output, excluding prefill and loading. The short prompt asks for a Python primes function. The long prompt uses the first 4,015 and last 81 tokens of the inventory coding prompt.
+
+| Routed experts | MTP | 45 prompt tokens | 4,096 prompt tokens |
+|---|---|---:|---:|
+| 8 CPU | Off | 77.0 | 69.7 |
+| 8 CPU | On | 83.1 | 74.3 |
+| 4 CPU + 4 Metal | Off | 89.9 | 78.1 |
+| 4 CPU + 4 Metal | On | 92.7 | 84.9 |
+| 3 CPU + 5 Metal | On | 91.7 | 83.0 |
+
+All configurations produced identical tokens. MTP accepted 86 of 104 proposals on the short prompt and 87 of 103 on the long prompt. The whole-token rates for four and five GPU experts overlapped across individual runs.
+
+#### GPU-only integer experts and the frozen Python prompt
+
+The table uses the README's 65,024-token `strata-code.prompt` in a 65,536-token window on the M4 Pro. Each run generated 256 greedy tokens. The rate is 510 tokens divided by the combined time after the first token in two passes in opposite orders. Each comparison shared one resident UD-IQ1_S model and prefilled checkpoint. The GPU rows were rerun after tuning their threadgroup sizes. The CPU and hybrid rows come from the earlier comparison on the same machine. Each pair of runs used the same target and draft weights with MTP enabled or disabled for generation.
+
+| Decoder | Ordinary tokens/s | MTP tokens/s | Accepted proposals |
+|---|---:|---:|---:|
+| CPU, INT8 attention | 70.02 | 71.08 | 118/137 |
+| CPU and Metal, four routed experts each | 76.74 | 84.76 | 118/137 |
+| Metal, float activations | 58.29 | 56.87 | 115/139 |
+| Metal, integer IQ1_S gate/up only | 59.84 | 57.97 | 116/139 |
+| Metal, integer routed IQ projections | 57.50 | 56.57 | 118/136 |
+
+Use the [Python command above](#beyond-64k) with `--gpu-experts 4` for hybrid decode or `--gpu-decode` for Metal with integer IQ1_S gate/up. Add `--mtp` for the second column of rates. The all-float and all-integer routed GPU variants were experimental controls. All configurations returned all three codes. The two CPU configurations generated identical tokens. Each GPU configuration matched its own MTP output. Changing GPU arithmetic changed the text.
+
+The Metal-only path uses the hybrid decoder's Q8_K activation packing, integer products and ordered block accumulation. Metal handles routing, the shared expert and the merge. Prefill retains its existing kernels, including one- and two-token tails. On a replay of the same 32 input tokens from the float continuation, the GPU timestamp medians below include the concurrent shared branch. Each operation ran in its own encoder for this measurement. Free generation used the usual single encoder per graph.
+
+| Fused projection | Layers | Float µs/layer | Integer µs/layer |
+|---|---:|---:|---:|
+| IQ1_S gate/up | 24 | 74.08 | 59.00 |
+| IQ1_M gate/up | 8 | 53.58 | 62.67 |
+| IQ2_XXS gate/up | 8 | 53.79 | 73.50 |
+| IQ2_XXS down | 32 | 30.83 | 42.29 |
+| IQ2_XS down | 8 | 29.92 | 40.54 |
+
+The integer version handles 16 outputs per SIMD group, with two independent sets of eight for down. A sweep at 4,096 prompt tokens also tested 32 and 64 gate/up rows. IQ1_S rose from 59 to 71 and 123 µs per layer. The sampled top-20 IDs and scores were identical across integer dispatch sizes. Using integer math only on the first 24 layers' gate/up projections saves about 0.36 ms per token in this replay. Switching the 32 IQ2_XXS down projections to integer math costs about 0.37 ms alone.
+
+A separate CPU/hybrid trace of the Python workload measured 11.80 ms per emitted token for hybrid MTP. Routed and shared experts took 2.94 ms versus 4.87 ms on CPU with MTP. They processed 342 MB of packed weights per emitted token, including repeated reads, for 116 versus 70 GB/s. The router and merge added 0.35 ms on the hybrid path. KV attention took 1.73 ms, including 0.37 ms for pool scores, 0.36 ms for selection, 0.34 ms for query–key scores, 0.14 ms for softmax and 0.49 ms for the value sum. The two vocabulary projections took 1.40 ms combined. The hybrid trace includes draft work and rejected proposals.
+
+#### Time and headroom by decode stage on M4 Pro
+
+These are milliseconds per **emitted** token for four CPU and four Metal routed experts with Q8_K activations. The shared expert runs on one CPU worker. Two timed 192-token continuations per configuration used the same checkpoints and prompts as above. The timers include worker synchronization. MTP includes rejected proposals and draft cache updates. All continuations matched the ordinary decoder's output for each prompt.
+
+| Stage | 45 ordinary | 45 MTP | 4,096 ordinary | 4,096 MTP | MTP gap at 45 / 4,096 |
+|---|---:|---:|---:|---:|---:|
+| Routed and shared experts, including top-8 selection | 2.59 | 2.83 | 2.58 | 2.86 | 1.08 / 1.07 |
+| Recurrent projections | 2.65 | 1.58 | 2.65 | 1.63 | 0.22 / 0.39 |
+| Vocabulary projections, target and draft | 1.22 | 1.35 | 1.23 | 1.36 | 0.07 / 0.16 |
+| Stream mixing projections | 1.38 | 0.89 | 1.39 | 0.88 | 0.11 / 0.22 |
+| Attention and indexer projections | 1.06 | 0.64 | 1.05 | 0.67 | 0.15 / 0.20 |
+| KV attention, including pool selection | 0.13 | 0.11 | 1.00 | 0.97 | 0.04 / 0.66 |
+| Recurrent state and convolution | 0.43 | 0.51 | 0.44 | 0.55 | ≈0 / ≈0 |
+| Router projection | 0.43 | 0.29 | 0.42 | 0.30 | 0.08 / 0.09 |
+| Remaining draft work | — | 0.23 | — | 0.32 | 0.16 / 0.10 |
+| PLE projections | 0.18 | 0.18 | 0.19 | 0.18 | 0.02 / 0.02 |
+| Merge, normalization, other operations and host time | 0.75 | 0.75 | 0.76 | 0.93 | — |
+| **Total** | **10.82** | **9.36** | **11.71** | **10.65** | |
+
+The gap compares separate 96-token replays in a temporary diagnostic build. Controls read the same weights or selected KV entries, skip arithmetic and restore recorded outputs. The state control retains the state reads and writes. The expert control also checks every routed ID and retains the CPU–GPU exchanges. The gaps are differences between median stage times over two passes per variant for experts and six for the other stages. They indicate the scale of potential savings. A real kernel must still compute the result. Frequency changes, scheduling and memory contention affect several stages together, so adding the gaps would overstate the precision of a throughput prediction.
+
+| Expert branches doing reads only | 45 MTP | 4,096 MTP |
+|---|---:|---:|
+| None | 2.92 | 3.01 |
+| GPU | 2.84 | 3.06 |
+| CPU routed and GPU | 2.91 | 2.99 |
+| CPU shared and GPU | 2.53 | 2.78 |
+| All three | 1.83 | 1.94 |
+
+When both routed branches only read weights, the shared expert finishes last by an average of 1.54 / 1.66 ms per emitted token. In a separate trace with all arithmetic enabled, the receiving worker spent 0.64 / 0.43 ms polling and copying results. Only 0.35 / 0.20 ms elapsed after all CPU branches finished. That interval includes outstanding GPU computation. At 4,096 tokens, the KV attention gap breaks down into 0.09 ms for query–key scores, 0.15 ms for softmax and 0.41 ms for weighting and accumulating values.
+
+The eight-worker read benchmark reached 232–235 GB/s. A mixed read of separate 512 MiB buffers at the expert CPU/GPU byte ratio reached 249–251 GB/s. With MTP, expert kernels processed 348 / 345 MB of packed weights per emitted token, or 123 / 121 GB/s. The corresponding vocabulary projections processed 232 / 227 GB/s. These rates count a paired panel once and repeated expert reads twice. Anchor and proposal shared 3.43 / 3.24 of eight routed IDs on average. Actual DRAM traffic depends on cache reuse. The memory controller histograms sampled about every 225 µs, too slowly to isolate a 60–75 µs expert layer. Across the full decode, the system-wide read plus write histogram averaged about 65% / 58% of the mixed streaming control with MTP and 76% / 71% without it.
+
 #### How well the CPU experts scale
 
 Set `CITRON_SCALE_THREADS=N` on `diagnostics/bench-cpu-stages "$model" 48` to run the branches in sequence twice without scan controls. The table shows the second 48-step pass at each worker count. The routed column includes the three IQ projections, and the shared column includes its Q5_K projections, coefficient and activation. The wait column measures the part of routed time that worker zero spent at the barriers.

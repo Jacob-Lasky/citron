@@ -205,6 +205,7 @@ class CPUDeviceTest < Minitest::Test
     sampling = Sampling.new(temperature:0,reasoning:'off')
     target = MetalTarget.new(GGUF.new(path),76,1,sampling,cpu_threads:8,mtp:true)
     dev = target.instance_variable_get(:@device)
+    assert_equal 0,dev.metal_experts
     assert_raises(ArgumentError) { dev.verify(75) }
     # Cross the 64-position attention threshold and several pool boundaries.
     prompt = Vocab.tokens(vocab,sampling.format_prompt('Write a Ruby function that computes the first 100 prime numbers.'))
@@ -217,6 +218,12 @@ class CPUDeviceTest < Minitest::Test
       [Digest::SHA256.digest(ranges.first),history,target.tokens.dup]
     end
     proposal = nil
+    # Compare both verifier rows before acceptance or rollback can discard one.
+    logits = target.instance_variable_get(:@graph).logits*4
+    verified = []
+    dev.define_singleton_method(:verify) do |position|
+      super(position).tap { verified << Digest::SHA256.digest(read(logits,2*MetalGraph::VOCAB*4)) }
+    end
     target.define_singleton_method(:propose) do |id,params|
       actual = super(id,params)
       proposal ? {proposal.call(position)=>1.0} : actual
@@ -234,11 +241,22 @@ class CPUDeviceTest < Minitest::Test
                    when :accept then ->(pos) { expected[pos-prompt.size+1] }
                    when :reject then ->(pos) { (expected[pos-prompt.size+1]+1)%MetalGraph::VOCAB }
                    end
-        result = []
-        target.decode(vocab,anchor,expected.size,sampling,Random.new(7),7) { |id| result << id }
-        assert_equal expected,result
-        assert_equal expected_state,fingerprint.call
-        assert_equal following,target.step(result.last)
+        run = lambda do
+          verified.clear
+          result = []
+          target.decode(vocab,anchor,expected.size,sampling,Random.new(7),7) { |id| result << id }
+          assert_equal expected,result
+          assert_equal expected_state,fingerprint.call
+          assert_equal following,target.step(result.last)
+          verified.dup
+        end
+        cpu_rows = run.call
+        if dev.enable_metal_experts(4,MetalGraph.expert_source)
+          target.rewind(prompt.size,initial)
+          assert_equal cpu_rows,run.call
+          assert_equal 4,dev.metal_experts
+          dev.enable_metal_experts(0,nil)
+        end
       end
     end
   ensure

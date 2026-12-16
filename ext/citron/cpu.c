@@ -1,4 +1,4 @@
-#include "bindings.h"
+#include "hybrid.h"
 #if defined(__ARM_FEATURE_DOTPROD) && defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
 #include <ruby/thread.h>
 #include <pthread.h>
@@ -78,8 +78,11 @@ struct CPU {
     Trace *trace;
     enum { LIVE, EMPTY, PACK, SCAN, STREAM, FLAT_DENSE, FLAT_IQ, TILED_IQ, HOT_IQ } probe;
     uint64_t elapsed[OP_COUNT], waited[OP_COUNT];
+    void *hybrid;
+    int metal_experts, offload;
     int shared_memory; // Weights and arena belong to a Metal device.
     uint32_t *pool_scratch; // Candidate scores for pool selection.
+    uint64_t ffn_layer_ns[40], ffn_receive_ns[40];
 };
 
 // All devices use the same codebooks. Keep them separate from mutable
@@ -580,13 +583,14 @@ static int shared_gate_rows(const CPU *d, const Command *gate, int nt) {
 static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned layer) {
     int helpers = d->schedule == HELPERS;
     int routed = helpers ? nt : nt - 1;
-    int tail = shared_gate_rows(d, c + ROUTED_GATE, nt);
+    int gpu = d->offload;
+    int tail = gpu ? 0 : shared_gate_rows(d, c + ROUTED_GATE, nt);
     unsigned base = layer * (routed + 1 + helpers);
     if (id == routed) {
         branch_input(d, c + SHARED_GATE, 0, 1, 0);
         projection(d, c + SHARED_DOWN, 0, 1);
         projection(d, c + SHARED_COEFF, 0, 1);
-        if (d->schedule == STATIC)
+        if (gpu || d->schedule == STATIC)
             return;
         if (tail) {
             // Only this worker reads these rows in the down projection.
@@ -610,18 +614,37 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
             if (!d->probe)
                 route(d->a + c->p[0], d->a + c->p[1], d->a + c->p[2]);
             atomic_store_explicit(&d->routed, base + 1 + helpers, memory_order_release);
+            if (gpu)
+                citron_hybrid_send(d->hybrid, layer + 1, d->a + c[ROUTED_GATE].p[1], d->a + c->p[1] + 8 - gpu);
         } else
             wait_routed(d, base + 1 + helpers);
-        branch_input(d, c + ROUTED_GATE, id, routed, tail);
+        branch_input(d, c + ROUTED_GATE, id, routed, gpu ? gpu * 512 : tail);
     }
-    // With eight routed workers each owns a complete expert from gate
-    // through down, so no other worker needs to read its activations.
-    if (!(helpers && routed == 8)) {
+    // Only the CPU-only, eight-worker helper schedule gives each routed
+    // worker a whole expert from gate through down.
+    if (gpu || !helpers || routed != 8) {
         if (id < routed)
             atomic_fetch_add_explicit(&d->routed, 1, memory_order_acq_rel);
         wait_routed(d, base + routed + 1 + helpers);
     }
-    if (d->schedule == DYNAMIC) {
+    if (gpu) {
+        // The last slots belong to Metal. Keep the shared worker independent.
+        int groups = (8 - gpu) * 512;
+        routed_projection(d, c + ROUTED_DOWN, 4 * (groups * id / routed), 4 * (groups * (id + 1) / routed), NULL);
+        if (id)
+            return;
+        uint64_t recv_start = d->measure ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+        if (!citron_hybrid_receive(d->hybrid, layer + 1, d->a + c[ROUTED_DOWN].p[2] + groups * 4)) {
+            // The GPU uses separate scratch, so we can complete this token on the CPU.
+            branch_input(d, c + ROUTED_GATE, routed, routed, gpu * 512);
+            routed_projection(d, c + ROUTED_DOWN, groups * 4, 8 * 2048, NULL);
+        }
+        if (recv_start) {
+            unsigned index = d->active == d->verify ? layer / 2 : layer;
+            uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - recv_start;
+            d->ffn_receive_ns[index] = c->second ? d->ffn_receive_ns[index] + elapsed : elapsed;
+        }
+    } else if (d->schedule == DYNAMIC) {
         // One initial chunk per routed worker. The shared worker can
         // take any remaining 512-row chunks as soon as it finishes.
         if (id < routed)
@@ -631,11 +654,11 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
             projection(d, c + ROUTED_DOWN, chunk, 32);
     } else {
         projection(d, c + ROUTED_DOWN, id, d->schedule == STATIC ? routed : nt);
-        if (helpers && !id) {
-            unsigned target = (layer + 1) * 2 * (d->nt - nt);
-            while (atomic_load_explicit(&d->shared, memory_order_acquire) < target)
-                __asm__ volatile("yield");
-        }
+    }
+    if (helpers && !id) {
+        unsigned target = (layer + 1) * 2 * (d->nt - nt);
+        while (atomic_load_explicit(&d->shared, memory_order_acquire) < target)
+            __asm__ volatile("yield");
     }
 }
 
@@ -691,6 +714,7 @@ static void execute(CPU *d, int id) {
     if (d->trace && d->active == d->cmd && d->end == d->total)
         barrier(d, id, nt, &target);
     int measure = d->measure && !id && !d->trace;
+    unsigned measured = 0;
     if (measure)
         d->ffn_ns = 0;
     Trace *trace = !id && d->active == d->cmd && d->end == d->total ? d->trace : NULL;
@@ -708,10 +732,15 @@ static void execute(CPU *d, int id) {
         if (measure && c->op == OP_route)
             begin = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         if (measure && begin && c->op == OP_experts) {
-            d->ffn_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - begin;
+            uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - begin;
+            d->ffn_ns += elapsed;
+            if (c->second && measured)
+                d->ffn_layer_ns[measured - 1] += elapsed;
+            else if (measured < 40)
+                d->ffn_layer_ns[measured++] = elapsed;
             begin = 0;
         }
-        if (c->split && d->schedule != SERIAL) {
+        if (c->split && (d->offload || d->schedule != SERIAL)) {
             split_experts(d, c, id, nt, layer++);
             step += MERGE - 1;
         } else if (c->paired) {
@@ -981,9 +1010,13 @@ static void *worker_main(void *arg) {
 
 static void *forward(void *arg) {
     CPU *d = arg;
+    int verify = d->verify && d->active == d->verify;
+    d->offload = (d->active == d->cmd || verify) && !d->probe ? d->metal_experts : 0;
+    if (d->offload)
+        citron_hybrid_begin(d->hybrid, 1 + verify);
     for (int i = 0; i < 32; i++) {
         float freq = powf(1e7f, -i / 32.f);
-        for (int row = 0; row <= (d->verify && d->active == d->verify); row++)
+        for (int row = 0; row <= verify; row++)
             for (int j = 0; j < 2; j++) {
                 float theta = (d->pos + row - 3 * j) * freq;
                 d->cs[row][j][i] = cosf(theta);
@@ -1001,6 +1034,10 @@ static void *forward(void *arg) {
     while (d->done < d->nt)
         pthread_cond_wait(&d->finish, &d->lock);
     pthread_mutex_unlock(&d->lock);
+    if (d->offload && !citron_hybrid_end(d->hybrid)) {
+        fprintf(stderr, "Metal expert handoff failed, continuing on CPU\n");
+        d->metal_experts = 0;
+    }
     return NULL;
 }
 
@@ -1020,8 +1057,9 @@ static void release(void *ptr) {
         for (int i = 0; i < OP_COUNT; i++)
             if (d->elapsed[i])
                 fprintf(stderr, "cpu %-15s %7.1f us %7.1f wait\n",
-                        i == OP_route && d->schedule != SERIAL ? "expert_block" : names[i],
+                        i == OP_route && (d->offload || d->schedule != SERIAL) ? "expert_block" : names[i],
                         d->elapsed[i] / 1e3 / d->steps, d->waited[i] / 1e3 / d->steps);
+    citron_hybrid_close(d->hybrid);
     free(d->pool_scratch);
     free(d->trace);
     free(d->workers);
@@ -1102,6 +1140,18 @@ static VALUE attention_mode_cpu(VALUE self, VALUE value) {
 }
 
 static VALUE ffn_ns_cpu(VALUE self) { return ULL2NUM(device(self)->ffn_ns); }
+
+static VALUE ffn_layer_ns_cpu(VALUE self) {
+    CPU *d = device(self);
+    // Receive time includes polling and copying the result. It is part of
+    // total branch time and can overlap other workers' projections.
+    VALUE times = rb_ary_new_capa(40), receive = rb_ary_new_capa(40);
+    for (int i = 0; i < 40; i++) {
+        rb_ary_push(times, ULL2NUM(d->ffn_layer_ns[i]));
+        rb_ary_push(receive, ULL2NUM(d->offload ? d->ffn_receive_ns[i] : 0));
+    }
+    return rb_ary_new_from_args(2, times, receive);
+}
 
 static void link_attention(Command *cmd, int total) {
     for (int i = 0; i < total; i++)
@@ -1250,6 +1300,41 @@ static VALUE attach_cpu(VALUE klass, VALUE metal, VALUE cap, VALUE threads, VALU
     rb_ivar_set(self, rb_intern("@metal"), metal);
     start_device(d, commands);
     return self;
+}
+
+static VALUE metal_experts_cpu(VALUE self) { return INT2NUM(device(self)->metal_experts); }
+
+static VALUE enable_metal_experts(VALUE self, VALUE count, VALUE source) {
+    CPU *d = device(self);
+    int n = NUM2INT(count);
+    if (n < 0 || n > 8)
+        rb_raise(rb_eArgError, "expected 0..8 Metal experts");
+    citron_hybrid_close(d->hybrid);
+    d->hybrid = NULL;
+    d->metal_experts = 0;
+    if (!n)
+        return Qtrue;
+    if (!d->shared_memory || d->nt < 2 || d->split_layers != 40)
+        return Qfalse;
+    CitronExpertLayer layers[40];
+    int l = 0;
+    for (int i = 0; i < d->prompt; i++) {
+        if (!d->cmd[i].split)
+            continue;
+        const Command *gate = d->cmd + i + ROUTED_GATE, *down = d->cmd + i + ROUTED_DOWN;
+        if (gate[1].op != gate->op || (gate->op != OP_mv_iq1_s && gate->op != OP_mv_iq1_m && gate->op != OP_mv_iq2_xxs) ||
+            (down->op != OP_mv_iq2_xxs && down->op != OP_mv_iq2_xs))
+            return Qfalse;
+        layers[l++] = (CitronExpertLayer){
+            gate->op == OP_mv_iq1_s ? "moe_gate_iq1_s" : gate->op == OP_mv_iq1_m ? "moe_gate_iq1_m" : "moe_gate_iq2_xxs",
+            down->op == OP_mv_iq2_xxs ? "moe_down_iq2_xxs" : "moe_down_iq2_xs",
+            gate->p[0], gate[1].p[0], down->p[0]};
+    }
+    d->hybrid = citron_hybrid_open(rb_ivar_get(self, rb_intern("@metal")), source, layers, n);
+    if (!d->hybrid)
+        return Qfalse;
+    d->metal_experts = n;
+    return Qtrue;
 }
 
 // Save the anchor's live history in the graph's rollback region. KV entries
@@ -1561,6 +1646,9 @@ void citron_init_cpu(VALUE citron) {
     rb_define_method(klass, "candidates", candidates_cpu, 6);
     rb_define_method(klass, "attention_mode=", attention_mode_cpu, 1);
     rb_define_method(klass, "ffn_ns", ffn_ns_cpu, 0);
+    rb_define_method(klass, "ffn_layer_ns", ffn_layer_ns_cpu, 0);
+    rb_define_method(klass, "enable_metal_experts", enable_metal_experts, 2);
+    rb_define_method(klass, "metal_experts", metal_experts_cpu, 0);
     rb_define_method(klass, "ffn_schedule=", schedule_cpu, 1);
     rb_define_method(klass, "trace_reset", trace_reset, 0);
     rb_define_method(klass, "trace_data", trace_data, 0);

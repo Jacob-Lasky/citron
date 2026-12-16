@@ -1,0 +1,141 @@
+#!/usr/bin/env ruby
+# Run free generation and replay the same CPU-generated inputs on each split.
+# Usage: ruby diagnostics/bench-metal-experts [--mtp] MODEL [STEPS [RAW_PROMPT [GPU_COUNTS [PROMPT_TOKENS]]]]
+# By default start at 4,096 tokens and generate another 4,096. Use - for
+# the built-in inventory prompt, e.g. MODEL 4096 - 0,4 30720.
+require_relative '../lib/citron'
+require_relative '../lib/citron/metal'
+include Citron
+$stdout.sync = true
+
+def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC_RAW)
+def rate(n,elapsed) = (n/elapsed).round(2)
+
+def inventory_prompt(vocab,sampling,length)
+  task = "Write a Python inventory audit module for these records with dataclasses, validation, parsing, reporting and a command-line interface. " \
+         "Include 100 individually named pytest functions covering distinct cases with concrete inputs and expected results. " \
+         "Write out every test. Output only Python code."
+  prefix,suffix = sampling.format_prompt("Read the following warehouse records.\n\0\n#{task}").split("\0")
+  tail = Vocab.tokens(vocab,suffix)
+  abort 'prompt too short for the inventory task' if length<tail.size+32
+  # Tokenize numbered records in chunks, keeping the request at the end.
+  ids = Vocab.tokens(vocab,prefix)
+  line = 0
+  while ids.size+tail.size<length
+    records = Array.new(256) do
+      text = "Record #{line}: warehouse cedar has blue crates and green labels. Inventory is checked daily.\n"
+      line += 1
+      text
+    end
+    ids.concat(Vocab.tokens(vocab,records.join))
+  end
+  ids.first(length-tail.size)+tail
+end
+
+mtp = !!ARGV.delete('--mtp')
+path = ARGV.fetch(0)
+n = Integer(ARGV.fetch(1,'4096'))
+counts = ARGV.fetch(3,'0,3,4,5').split(',')
+abort 'expected positive steps and GPU expert counts in 0..8' unless n>0 && counts.any? && counts.all? { |g| g.match?(/\A[0-8]\z/) }
+counts.map!(&:to_i)
+sampling = Sampling.new(temperature:0,reasoning:'off',presence_penalty:0)
+source = MetalGraph.expert_source
+begin
+  vocab = Vocab.open(path)
+  if ARGV[2] && ARGV[2]!='-'
+    prompt = Vocab.tokens(vocab,File.binread(ARGV[2]))
+    if ARGV[4]
+      # Preserve the instruction and assistant prefix at the end of the inventory prompt.
+      length = Integer(ARGV[4])
+      abort 'expected at least 82 tokens and a sufficiently long prompt' unless length.between?(82,prompt.size)
+      prompt = prompt.first(length-81)+prompt.last(81)
+    end
+  else
+    prompt = inventory_prompt(vocab,sampling,Integer(ARGV.fetch(4,'4096')))
+  end
+  model = GGUF.new(path)
+  groups = (0...40).group_by do |i|
+    %w[gate down].map { |part| model.tensors.fetch("blk.#{i}.ffn_#{part}_exps.weight").type }.join('/')
+  end
+  target = MetalTarget.new(model,[8192,prompt.size+n].max,MetalGraph::DEFAULT_BATCH,sampling,cpu_threads:8,mtp:mtp)
+  dev = target.instance_variable_get(:@device)
+  dev.ffn_schedule = 'rejoin'
+  dev.enable_metal_experts(0,source)
+  target.prefill(prompt[0...-1])
+  saved = target.snapshot
+  # Both modes use the same prefill, hidden state, weights and arena. Only
+  # enable speculation during free generation, keeping single-row replay intact.
+  target.instance_variable_set(:@mtp,false) if mtp
+  verification = []
+  if mtp
+    dev.define_singleton_method(:verify) do |position|
+      super(position).tap { verification << ffn_layer_ns }
+    end
+  end
+  ids = [prompt.last]
+  reference = Array.new(n) do
+    row = target.step(ids.last)
+    ids << row.unpack1('L')
+    row
+  end
+  puts "#{prompt.size} prompt tokens, #{n} steps, eight CPU workers, MTP #{mtp ? 'on for generation only' : 'off'}"
+  paired = counts.to_h { |g| [g,[]] }
+  results = counts.to_h { |g| [g,[]] }
+  (counts+counts.reverse).each do |g|
+    abort "unsupported split #{g}" unless dev.enable_metal_experts(g,source)
+    target.rewind(prompt.size-1,saved)
+    verification.clear
+    target.instance_variable_set(:@mtp,true) if mtp
+    tokens = []
+    rng = Random.new(3)
+    start = clock
+    anchor = sampling.sample(target.step(ids.first),rng)
+    target.decode(vocab,anchor,n,sampling,rng,3) { |id| tokens << id }
+    elapsed = clock-start
+    generated = tokens.size
+    if mtp
+      target.instance_variable_set(:@mtp,false)
+      abort 'no verifier calls' if verification.empty?
+      abort 'MTP output differs from CPU reference' if tokens!=ids.drop(1).first(generated)
+      paired[g].concat(verification)
+    end
+    target.rewind(prompt.size-1,saved)
+    times,ffn,layers,top = [],[],[],[]
+    exact = 0
+    n.times do |i|
+      start = clock
+      row = target.step(ids[i])
+      times << clock-start
+      ffn << dev.ffn_ns/1e6
+      layers << dev.ffn_layer_ns unless mtp
+      top << row.unpack1('L')
+      exact += 1 if row==reference[i]
+    end
+    abort "fell back to CPU during split #{g}" unless dev.metal_experts==g
+    abort "inconsistent replay for split #{g}" if results[g].any? && results[g].first.last!=top
+    results[g] << [generated,elapsed,times,ffn,layers,top]
+    puts "#{g} GPU experts, #{rate(generated,elapsed)} greedy tokens/s, #{rate(n,times.sum)} replay tokens/s, #{exact}/#{n} exact top-20 rows"
+  end
+  results.each do |g,rows|
+    generated,elapsed,times,ffn,layers,top = rows.transpose
+    total,receive = (mtp ? paired[g] : layers.flatten(1)).transpose
+    width = mtp ? 2 : 1
+    groups.each do |format,indices|
+      samples = total.map { |row| row.values_at(*indices).sum / (1000.0*indices.size*width) }.sort
+      wait = receive.map { |row| row.values_at(*indices).sum / (1000.0*indices.size*width) }.sort
+      puts '%s %s %.3f us/layer/row median, %.3f us/layer/row mean, %.3f us/layer/row median receive' %
+        [g,format,samples[samples.size/2],samples.sum/samples.size,wait[wait.size/2]]
+    end
+    replay = times.flatten
+    mismatches = top.first.zip(ids.drop(1)).count { |a,b| a!=b }
+    if mtp
+      puts '%s GPU experts, %d verifier calls, %.3f ms median expert time per pair' %
+        [g,total.size,total.map(&:sum).sort[total.size/2]/1e6]
+    end
+    puts '%s GPU experts, %.2f greedy tokens/s, %.2f replay tokens/s, %.3f ms median single-row expert time, %d/%d greedy choices changed on replay' %
+      [g,rate(generated.sum,elapsed.sum),rate(replay.size,replay.sum),ffn.flatten.sort[replay.size/2],mismatches,n]
+  end
+ensure
+  target&.close
+  Vocab.close(vocab) if vocab
+end

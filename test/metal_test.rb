@@ -252,6 +252,91 @@ class MetalGenerationTest < Minitest::Test
     cache&.close
   end
 
+  def test_gpu_integer_experts
+    path = ENV['CITRON_METAL_MODEL']
+    skip unless path && defined?(MetalDevice) && defined?(CPUDevice)
+    model = GGUF.new(path)
+    graph = MetalGraph.new(model,128,16,mtp:true)
+    # Only IQ1_S gate/up changes, and only during decode.
+    [1,2].each do |n|
+      refute graph.commands(0,n,false).any? { |name,*| name.start_with?('q8_moe_') }
+      kernels = graph.commands(0,n,true).map(&:first).grep(/^q8_moe_/)
+      assert_equal ['q8_moe_gate_iq1_s']*24,kernels
+    end
+
+    # Compare both verifier rows with the CPU using the same selected IDs.
+    gpu = File.open(path,'rb') { |io| MetalDevice.open(MetalGraph.source,io.fileno,graph.ranges,graph.arena_bytes) }
+    gpu.pack(graph.packed_matrices)
+    ops = graph.commands(0,2,true)
+    first = ops.index { |op| op.first=='q8_moe_gate_iq1_s' }
+    gate = ops[first][3].unpack('L*')
+    rng = Random.new(13)
+    x = Array.new(2) { Array.new(2048) { rng.rand-0.5 }.pack('e*') }
+    gpu.write(gate[2]*4,x.join)
+    gpu.submit(ops[first-1,2],0,2,false)
+    gpu.wait
+    ids = gpu.read(gate[5]*4,16*4)
+    mid = gpu.read(gate[3]*4,8192*4)
+    commands = graph.cpu_commands(true)
+    block = commands[commands.index { |op| op.first=='route' }+1,3]
+    g = block.first[3].unpack('L*')
+    cpu = CPUDevice.attach(gpu,128,1,block,0)
+    x.each_with_index do |input,i|
+      cpu.write(g[1]*4,input)
+      cpu.write(g[6]*4,ids.byteslice(i*32,32))
+      cpu.run(0,true)
+      assert cpu.read(g[2]*4,16384)==mid.byteslice(i*16384,16384), "gate/up row #{i}"
+    end
+  ensure
+    cpu&.close
+    gpu&.close
+  end
+
+  def test_metal_expert_handoff
+    path = ENV['CITRON_METAL_MODEL']
+    skip unless path && defined?(MetalDevice) && defined?(CPUDevice)
+    require_relative '../lib/citron/metal'
+    target = MetalTarget.new(GGUF.new(path),128,16,Sampling.new(temperature:0),cpu_threads:4,gpu_experts:4)
+    dev = target.instance_variable_get(:@device)
+    offset = target.instance_variable_get(:@graph).logits*4
+    source = MetalGraph.expert_source
+    skip 'system-scope handoff unavailable' if dev.metal_experts.zero?
+    assert_equal 4,dev.metal_experts
+    dev.ffn_schedule = 'serial' # Enable per-layer timing with the four-worker CPU baseline.
+    assert_raises(ArgumentError) { dev.enable_metal_experts(9,source) }
+    assert dev.enable_metal_experts(0,source)
+    run = lambda do
+      target.rewind(0,nil)
+      [1,118,235].map do |id|
+        target.step(id)
+        dev.read(offset,MetalGraph::VOCAB*4)
+      end
+    end
+    cpu = run.call
+    times,receive = dev.ffn_layer_ns
+    assert_equal 40,times.size
+    assert_equal dev.ffn_ns,times.sum
+    assert_equal 0,receive.sum
+    [1,4,8].each do |count|
+      assert dev.enable_metal_experts(count,source)
+      assert cpu == run.call, "CPU logits changed with #{count} Metal experts"
+      assert_equal count,dev.metal_experts
+    end
+    times,receive = dev.ffn_layer_ns
+    assert_equal dev.ffn_ns,times.sum
+    assert_equal 40,receive.size
+    assert receive.zip(times).all? { |wait,total| wait>0 && wait<=total }
+    # Corrupt the echo, then let the echo pass but reject the first real
+    # request. In the latter case the CPU must finish even that first token.
+    refute dev.enable_metal_experts(4,source.sub('dst[i] = src[i];','dst[i] = 0;'))
+    fault = source.sub('ready = request == seq;', 'ready = request == seq && input[0] == as_type<uint>(seq * 2048.0f);')
+    assert dev.enable_metal_experts(4,fault)
+    assert cpu == run.call, 'fallback changed CPU logits'
+    assert_equal 0,dev.metal_experts
+  ensure
+    target&.close
+  end
+
   def test_chunking_and_rewind
     path = ENV['CITRON_METAL_MODEL']
     skip unless path && defined?(MetalDevice)

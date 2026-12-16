@@ -13,7 +13,15 @@ module Citron
           # Keep Q4_K scales in float when shifting the high nibble.
           .gsub("xb->d / 16.h", "float(xb->d) / 16.f")
           .sub('#include "ggml-common.h"') { File.read("#{src}/ggml-common.h") } +
-        File.read(File.expand_path('../../shaders/qwen4.metal', __dir__))
+        File.read(File.expand_path('../../shaders/qwen4.metal', __dir__)) + "\n" +
+        File.read(File.expand_path('../../shaders/experts-q8.metal',__dir__))
+    end
+
+    def self.expert_source
+      source = File.read(File.expand_path('../../shaders/hybrid.metal',__dir__))
+      common = File.read(File.expand_path('../../deps/llama.cpp/ggml/src/ggml-common.h',__dir__))
+      kernels = File.read(File.expand_path('../../shaders/experts-q8.metal',__dir__))
+      source+"\n"+kernels.sub('#include "ggml-common.h"') { common }
     end
 
     VOCAB = 248320
@@ -121,6 +129,7 @@ module Citron
         # number of recorded graphs, including their packed argument strings.
         @schedules.shift if @schedules.size >= 12
         @n, @ops = n, []
+        @decode = head
         @scratch = row.zero? ? @base : @second_base
         @residual = draft ? @draft_hidden : @hidden+row*8192
         if draft
@@ -385,9 +394,15 @@ module Citron
       w = ->(name,dims,format) { weight(name+'.weight',dims,format) }
       routed_gate, shared_gate = tmp(4096),tmp(512)
       coeff, routed, shared = tmp(1),tmp(8*2048),tmp(2048)
-      # Compute gate and up together, four IQ1_S rows or two other rows per SIMD group.
+      # Only IQ1_S gate/up benefits from integer dot products on Metal.
+      # Keep float arithmetic for all prefill widths, including short tails.
+      gate = "moe_gate_#{gate_type.downcase}"
       routed_groups = gate_type=='IQ1_S' ? 128 : 256
-      op("moe_gate_#{gate_type.downcase}",(routed_groups+32+1)*8,
+      if @decode && gate_type=='IQ1_S'
+        gate = 'q8_moe_gate_iq1_s'
+        routed_groups = 32 # 16 rows per SIMD group, eight groups per threadgroup
+      end
+      op(gate,(routed_groups+32+1)*8,
          w.('ffn_gate_exps',[2048,512,256],gate_type),w.('ffn_up_exps',[2048,512,256],gate_type),x,
          routed_gate,logits,ids,probabilities,
          w.('ffn_gate_shexp',[2048,512],'Q5_K'),w.('ffn_up_shexp',[2048,512],'Q5_K'),shared_gate,

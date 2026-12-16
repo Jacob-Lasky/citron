@@ -14,6 +14,8 @@ Throughput (tokens/s) with 65,024-token prompts in a 64K window:
 Features:
 
 - The GPU does the prefill and the CPU generates the tokens. Weights are shared in the main memory.
+- Use `--gpu-experts N` to run N of the eight routed experts per layer on Metal during CPU decode (default 0). On the M4 Pro, `--gpu-experts 4 --mtp` was fastest in the [Python benchmark](benchmark-macbook.md#gpu-only-integer-experts-and-the-frozen-python-prompt). Hybrid decode requires at least two CPU threads. The CPU handles routing, the shared expert and MTP drafting even at N=8. The GPU uses the same Q8_K activations and integer dot products as the CPU. If the handoff check fails or a transfer times out, Citron falls back to the CPU.
+- Use `--gpu-decode` for full Metal decode. It uses integer dot products for IQ1_S gate and up projections and floating-point activations for the remaining expert projections. This can change token choices.
 - 9.5 GiB peak at 64K context, mostly the 8.4 GiB of weights. The n-gram table and token embeddings stay on the SSD.
 - Contexts up to 256K, about 0.7 GiB more per 64K.
 - INT8 attention on the CPU by default (`--cpu-attention fp32` to disable).
