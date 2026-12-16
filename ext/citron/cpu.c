@@ -84,7 +84,8 @@ struct CPU {
     enum { LIVE, EMPTY, PACK, SCAN, STREAM, FLAT_DENSE, FLAT_IQ, TILED_IQ, HOT_IQ } probe;
     uint64_t elapsed[OP_COUNT], waited[OP_COUNT];
     void *hybrid;
-    int metal_experts, offload, attention_done;
+    int metal_experts, offload;
+    _Atomic(const Command *) failed_at;
     int shared_memory; // Weights and arena belong to a Metal device.
     uint32_t *pool_scratch; // Candidate scores for pool selection.
     uint64_t ffn_layer_ns[40], ffn_receive_ns[40];
@@ -553,8 +554,13 @@ static void shared_workers(CPU *d, int id, int count) {
         if (!c->split)
             continue;
         pthread_mutex_lock(&d->lock);
-        while (atomic_load_explicit(&d->routed, memory_order_acquire) < ready)
+        while (atomic_load_explicit(&d->routed, memory_order_acquire) < ready) {
+            if (d->failed_at) {
+                pthread_mutex_unlock(&d->lock);
+                return;
+            }
             pthread_cond_wait(&d->branch, &d->lock);
+        }
         pthread_mutex_unlock(&d->lock);
         branch_input(d, c + SHARED_GATE, id, count, 0);
         atomic_fetch_add_explicit(&d->shared, 1, memory_order_acq_rel);
@@ -639,11 +645,8 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
         if (id)
             return;
         uint64_t recv_start = d->measure ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
-        if (!citron_hybrid_receive(d->hybrid, layer + 1, d->a + c[ROUTED_DOWN].p[2] + groups * 4)) {
-            // The GPU uses separate scratch, so we can complete this token on the CPU.
-            branch_input(d, c + ROUTED_GATE, routed, routed, gpu * 512);
-            routed_projection(d, c + ROUTED_DOWN, groups * 4, 8 * 2048, NULL);
-        }
+        if (!citron_hybrid_receive(d->hybrid, layer + 1, d->a + c[ROUTED_DOWN].p[2] + groups * 4))
+            d->failed_at = c;
         if (recv_start) {
             unsigned index = d->active == d->verify ? layer / 2 : layer;
             uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - recv_start;
@@ -1037,13 +1040,11 @@ static void execute(CPU *d, int id) {
                             const uint32_t *q = c[3 * r].p;
                             input[r] = (CitronAttentionRow){d->a + q[0], (const uint32_t *)(d->a + q[1]), d->a + q[4]};
                         }
-                        d->attention_done = citron_hybrid_attention(d->hybrid, layer / rows, input);
+                        if (!citron_hybrid_attention(d->hybrid, layer / rows, input))
+                            d->failed_at = c;
                     }
-                    barrier(d, id, nt, &target);
-                    if (d->attention_done) {
-                        step += 3 * rows - 1;
-                        break;
-                    }
+                    step += 3 * rows - 1;
+                    break;
                 }
                 if (pairs) {
                     EACH(j, 8)
@@ -1094,6 +1095,10 @@ static void execute(CPU *d, int id) {
         uint64_t t2 = (trace || profile) ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
         if (nt > 1)
             barrier(d, id, nt, &target);
+        // Stop together at the failing operation's barrier, even if a
+        // worker is still leaving the preceding barrier when it fails.
+        if (d->offload && (c->split || c->op == OP_qk) && d->failed_at == c)
+            return;
         if (trace || profile) {
             uint64_t t3 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
             if (trace) {
@@ -1125,6 +1130,8 @@ static void *worker_main(void *arg) {
         pthread_mutex_unlock(&d->lock);
         execute(d, w->id);
         pthread_mutex_lock(&d->lock);
+        if (!w->id && d->failed_at && d->schedule == HELPERS)
+            pthread_cond_broadcast(&d->branch);
         if (++d->done == d->nt)
             pthread_cond_signal(&d->finish);
     }
@@ -1136,6 +1143,7 @@ static void *forward(void *arg) {
     CPU *d = arg;
     int verify = d->verify && d->active == d->verify;
     d->offload = (d->active == d->cmd || verify) && !d->probe ? d->metal_experts : 0;
+    d->failed_at = NULL;
     if (d->offload)
         citron_hybrid_begin(d->hybrid, 1 + verify, d->pos, d->attention == SDOT_QK);
     for (int i = 0; i < 32; i++) {
@@ -1158,10 +1166,10 @@ static void *forward(void *arg) {
     while (d->done < d->nt)
         pthread_cond_wait(&d->finish, &d->lock);
     pthread_mutex_unlock(&d->lock);
-    if (d->offload && !citron_hybrid_end(d->hybrid)) {
-        fprintf(stderr, "Metal handoff failed, continuing on CPU\n");
-        d->metal_experts = 0;
-    }
+    if (d->offload && !citron_hybrid_end(d->hybrid))
+        return "Metal command buffer failed";
+    if (d->failed_at)
+        return d->failed_at->op == OP_qk ? "Metal attention reply missing" : "Metal expert reply missing";
     return NULL;
 }
 
@@ -1301,6 +1309,7 @@ static CPU *new_device(VALUE klass, VALUE *self, VALUE cap, VALUE threads, VALUE
     atomic_init(&d->routed, 0);
     atomic_init(&d->next, 0);
     atomic_init(&d->shared, 0);
+    atomic_init(&d->failed_at, NULL);
 
     pthread_mutex_init(&d->lock, NULL);
     pthread_cond_init(&d->branch, NULL);
@@ -1559,7 +1568,9 @@ static VALUE enable_mtp(VALUE self, VALUE second, VALUE draft, VALUE prefix) {
 }
 
 static VALUE run_unlocked(VALUE self) {
-    rb_thread_call_without_gvl(forward, RTYPEDDATA_DATA(self), NULL, NULL);
+    const char *error = rb_thread_call_without_gvl(forward, RTYPEDDATA_DATA(self), NULL, NULL);
+    if (error)
+        rb_raise(rb_eRuntimeError, "%s", error);
     return Qnil;
 }
 static VALUE clear_busy(VALUE self) {

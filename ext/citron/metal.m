@@ -149,8 +149,8 @@ void citron_metal_memory(VALUE self, void **weights, size_t *weight_bytes, void 
     *arena_bytes = d.arena.length;
 }
 
-// Hybrid decode uses a single command buffer for all 40 layers. The only
-// concurrent writes exchanged by the processors go through the mailbox.
+// Normally one command buffer covers all 40 layers. The only concurrent
+// writes exchanged by the processors go through the mailbox.
 @interface CitronHybrid : NSObject {
   @public
     id<MTLCommandQueue> queue;
@@ -160,7 +160,7 @@ void citron_metal_memory(VALUE self, void **weights, size_t *weight_bytes, void 
     id<MTLComputePipelineState> quantize, qk, softmax, attend, reduce;
     id<MTLComputePipelineState> gate[40], down[40];
     CitronExpertLayer layer[40];
-    int count, failed, rows, pos;
+    int count, rows, pos, quantize_input;
 }
 @end
 @implementation CitronHybrid
@@ -220,21 +220,23 @@ static void encode_attention(CitronHybrid *h, id<MTLComputeCommandEncoder> enc, 
 }
 
 // Verification shares one attention request but uses separate expert
-// requests for the anchor and proposal at each layer.
-static void encode_hybrid(CitronHybrid *h, int rows, int pos, int quantize) {
-    h->rows = rows;
-    h->pos = pos;
+// requests for the anchor and proposal at each layer. Resuming an expert
+// skips that layer's attention, which the CPU has already consumed.
+static void encode_hybrid(CitronHybrid *h, unsigned resume) {
+    int rows = h->rows;
     int probe = rows == 0;
-    h->failed = 0;
-    memset(h->mailbox.contents, 0, MAIL_INPUT * sizeof(float));
     memset(h->scratch.contents, 0, INPUT * sizeof(float));
     h->command = [h->queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [h->command computeCommandEncoder];
+    [enc setBuffer:h->scratch offset:0 atIndex:5];
     uint32_t steps = probe ? 3 : 40 * rows;
-    for (uint32_t seq = 1; seq <= steps; seq++) {
+    uint32_t first = resume ? resume : 1;
+    if (resume >= ATTENTION_SEQ)
+        first = (resume - ATTENTION_SEQ) * rows + 1;
+    for (uint32_t seq = first; seq <= steps; seq++) {
         int l = probe ? 0 : (seq - 1) / rows;
-        if (!probe && (seq - 1) % rows == 0 && h->layer[l].kv_offset)
-            encode_attention(h, enc, l, quantize);
+        if (!probe && seq != resume && (seq - 1) % rows == 0 && h->layer[l].kv_offset)
+            encode_attention(h, enc, l, h->quantize_input);
         acquire_input(h, enc, seq, 2048 + h->count);
         if (!probe) {
             const CitronExpertLayer *p = h->layer + l;
@@ -263,8 +265,6 @@ static void encode_hybrid(CitronHybrid *h, int rows, int pos, int quantize) {
 
 void citron_hybrid_send(void *hybrid, unsigned seq, const float *input, const float *ids) {
     CitronHybrid *h = (__bridge CitronHybrid *)hybrid;
-    if (h->failed)
-        return;
     float *mail = h->mailbox.contents;
     memcpy(mail + MAIL_INPUT, input, 2048 * 4);
     memcpy(mail + MAIL_INPUT + 2048, ids, h->count * 4);
@@ -272,20 +272,29 @@ void citron_hybrid_send(void *hybrid, unsigned seq, const float *input, const fl
 }
 
 static int wait_output(CitronHybrid *h, unsigned seq) {
-    if (h->failed)
-        return 0;
-    float *mail = h->mailbox.contents;
-    atomic_uint *flags = (atomic_uint *)mail;
-    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    unsigned ack;
-    while ((ack = atomic_load(flags + 32)) != seq) {
-        if (ack == UINT32_MAX || clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start > 500000000) {
-            h->failed = 1;
-            atomic_store(flags, UINT32_MAX);
+    atomic_uint *reply = (atomic_uint *)h->mailbox.contents + 32;
+    for (;;) {
+        for (unsigned i = 0; i < 4096; i++)
+            if (atomic_load(reply) == seq)
+                return 1;
+        if (h->command && h->command.status < MTLCommandBufferStatusCompleted)
+            continue;
+
+        // The GPU may have published this result and stopped waiting for
+        // the next input before the CPU observed the reply.
+        [h->command waitUntilCompleted];
+        if (h->command.status != MTLCommandBufferStatusCompleted)
             return 0;
+        if (atomic_load(reply) == seq)
+            return 1;
+        // Only restart if the GPU stopped at this request. Its input and
+        // sequence number are already in the mailbox.
+        if (*(uint32_t *)h->scratch.contents != seq)
+            return 0;
+        @autoreleasepool {
+            encode_hybrid(h, seq);
         }
     }
-    return 1;
 }
 
 int citron_hybrid_receive(void *hybrid, unsigned seq, float *output) {
@@ -299,8 +308,6 @@ int citron_hybrid_receive(void *hybrid, unsigned seq, float *output) {
 
 int citron_hybrid_attention(void *hybrid, unsigned layer, const CitronAttentionRow *input) {
     CitronHybrid *h = (__bridge CitronHybrid *)hybrid;
-    if (h->failed)
-        return 0;
     float *mail = h->mailbox.contents;
     float *queries = mail + MAIL_INPUT, *selected = queries + h->rows * 4096;
     for (int r = 0; r < h->rows; r++) {
@@ -322,7 +329,12 @@ int citron_hybrid_attention(void *hybrid, unsigned layer, const CitronAttentionR
 
 void citron_hybrid_begin(void *hybrid, int rows, int pos, int quantize) {
     @autoreleasepool {
-        encode_hybrid((__bridge CitronHybrid *)hybrid, rows, pos, quantize);
+        CitronHybrid *h = (__bridge CitronHybrid *)hybrid;
+        h->rows = rows;
+        h->pos = pos;
+        h->quantize_input = quantize;
+        memset(h->mailbox.contents, 0, MAIL_INPUT * sizeof(float));
+        encode_hybrid(h, 0);
     }
 }
 
@@ -330,7 +342,7 @@ int citron_hybrid_end(void *hybrid) {
     @autoreleasepool {
         CitronHybrid *h = (__bridge CitronHybrid *)hybrid;
         [h->command waitUntilCompleted];
-        int ok = !h->failed && h->command.status == MTLCommandBufferStatusCompleted;
+        int ok = h->command.status == MTLCommandBufferStatusCompleted;
         h->command = nil;
         return ok;
     }
@@ -388,14 +400,16 @@ void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *lay
         // Exercise both directions and mailbox reuse before trusting this compiler/device.
         h->count = 1;
         float x[2048], y[2048], id = 0;
-        encode_hybrid(h, 0, 0, 0);
+        citron_hybrid_begin((__bridge void *)h, 0, 0, 0);
         int valid = 1;
         for (unsigned seq = 1; seq <= 3; seq++) {
             for (int i = 0; i < 2048; i++)
                 x[i] = seq * 2048 + i;
             citron_hybrid_send((__bridge void *)h, seq, x, &id);
-            if (!citron_hybrid_receive((__bridge void *)h, seq, y) || memcmp(x, y, sizeof(x)))
+            if (!citron_hybrid_receive((__bridge void *)h, seq, y) || memcmp(x, y, sizeof(x))) {
                 valid = 0;
+                break;
+            }
         }
         if (!citron_hybrid_end((__bridge void *)h) || !valid)
             return NULL;

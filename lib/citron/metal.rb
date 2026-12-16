@@ -70,7 +70,7 @@ module Citron
         @cpu_device = CPUDevice.attach(@gpu,capacity,cpu_threads,@graph.cpu_commands(true),@graph.cpu_commands(false).size)
         @cpu_device.attention_mode = qk
         if gpu_experts>0 && !@cpu_device.enable_metal_experts(gpu_experts,MetalGraph.expert_source)
-          warn 'Metal handoff unavailable, using CPU'
+          raise 'Metal handoff unavailable for --gpu-experts'
         end
         @graph.cpu_mtp(@cpu_device) if mtp
       end

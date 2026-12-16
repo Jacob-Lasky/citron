@@ -11,8 +11,8 @@ inline void system_fence() {
 }
 
 // flags[0] and flags[32] are the request and reply on separate cache lines.
-// A timeout poisons the rest of this command buffer. Never let an invalid
-// request supply weight indices to the following projection kernels.
+// On timeout skip the remaining dispatches, preserving the last reply and
+// its payload until the CPU consumes them and resubmits the missing work.
 kernel void acquire_input(volatile coherent(system) device uint *flags [[buffer(0)]],
                           volatile coherent(system) device uint *input [[buffer(1)]],
                           device uint *scratch [[buffer(2)]], constant uint2 &args [[buffer(3)]],
@@ -22,30 +22,35 @@ kernel void acquire_input(volatile coherent(system) device uint *flags [[buffer(
     if (!tid) {
         uint request = 0;
         if (!scratch[0]) {
-            for (uint i=0; i<524288; i++) {
+            for (uint i=0; i<32768; i++) {
                 system_fence();
                 request = flags[0];
-                if (request == seq || request == ~0u) break;
+                if (request == seq) break;
             }
         }
         ready = request == seq;
-        if (!ready) scratch[0] = 1;
+        if (!ready && !scratch[0])
+            scratch[0] = seq;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!ready) return;
     for (uint i=tid; i<args.y; i+=512)
-        scratch[4+i] = ready ? input[i] : 0;
+        scratch[4+i] = input[i];
 }
 
+#define STOP_FLAG device const uint &stopped [[buffer(5)]]
 kernel void return_output(device const uint *src [[buffer(0)]],
                           volatile coherent(system) device uint *dst [[buffer(1)]],
-                          uint i [[thread_position_in_grid]]) {
+                          STOP_FLAG, uint i [[thread_position_in_grid]]) {
+    if (stopped) return;
     dst[i] = src[i];
     system_fence();
 }
 
 kernel void release_output(volatile coherent(system) device uint *flags [[buffer(0)]],
                            device const uint *scratch [[buffer(1)]], constant uint &seq [[buffer(2)]]) {
-    flags[32] = scratch[0] ? ~0u : seq;
+    if (scratch[0]) return;
+    flags[32] = seq;
     system_fence();
 }
 
@@ -53,16 +58,18 @@ kernel void release_output(volatile coherent(system) device uint *flags [[buffer
 // read the anchor KV, only the second can read the proposal KV.
 struct AttentionBatch { uint pos, rows, parts; };
 
-kernel void quantize_queries(device float *q [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+kernel void quantize_queries(device float *q [[buffer(0)]], STOP_FLAG, uint2 gid [[thread_position_in_grid]]) {
+    if (stopped) return;
     uint i=gid.y*4096+gid.x;
     float v=q[i], mx=simd_max(abs(v));
     q[i]=mx>0 ? rint(v*ratio(127.f,mx))*(mx*(1.f/127.f)) : 0;
 }
 
-#define ATTENTION_ARGS device float *input [[buffer(0)]], device const block_q8_0 *past [[buffer(1)]], \
+#define ATTENTION_ARGS STOP_FLAG, device float *input [[buffer(0)]], device const block_q8_0 *past [[buffer(1)]], \
     device float *scores [[buffer(2)]], constant AttentionBatch &b [[buffer(4)]], uint2 gid [[thread_position_in_grid]]
 
 kernel void hybrid_qk(ATTENTION_ARGS) {
+    if (stopped) return;
     device uint *selected=(device uint *)(input+4096*b.rows);
     AttentionKV kv={past,(device const block_q8_0 *)(selected+513*b.rows),b.pos};
     attention_qk(input+gid.y*4096,selected+gid.y*513,kv,scores+gid.y*16*2056,
@@ -71,8 +78,9 @@ kernel void hybrid_qk(ATTENTION_ARGS) {
 
 // One threadgroup per query head. Zero the padding consumed by the last
 // eight-position tile in attention_values.
-kernel void hybrid_softmax(device float *scores [[buffer(2)]], constant AttentionBatch &b [[buffer(4)]],
+kernel void hybrid_softmax(STOP_FLAG, device float *scores [[buffer(2)]], constant AttentionBatch &b [[buffer(4)]],
                            uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (stopped) return;
     uint len=visible(b.pos+group.y+1);
     device float *v=scores+(group.y*16+group.x)*2056;
     threadgroup float peaks[8], sums[8];
@@ -96,15 +104,17 @@ kernel void hybrid_softmax(device float *scores [[buffer(2)]], constant Attentio
 }
 
 kernel void hybrid_attend(ATTENTION_ARGS, device float *partial [[buffer(3)]]) {
+    if (stopped) return;
     device uint *selected=(device uint *)(input+4096*b.rows);
     AttentionKV kv={past,(device const block_q8_0 *)(selected+513*b.rows),b.pos};
     attention_values(scores+gid.y*16*2056,selected+gid.y*513,kv,partial+gid.y*b.parts*4096,
                      b.parts,visible(b.pos+gid.y+1),gid.x/32,gid.x%32);
 }
 
-kernel void hybrid_reduce(volatile coherent(system) device uint *dst [[buffer(0)]],
+kernel void hybrid_reduce(STOP_FLAG, volatile coherent(system) device uint *dst [[buffer(0)]],
                           device const float *partial [[buffer(3)]], constant AttentionBatch &b [[buffer(4)]],
                           uint2 gid [[thread_position_in_grid]]) {
+    if (stopped) return;
     float sum=0;
     for(uint i=0;i<b.parts;i++) sum+=partial[(gid.y*b.parts+i)*4096+gid.x];
     dst[gid.y*4096+gid.x]=as_type<uint>(sum);

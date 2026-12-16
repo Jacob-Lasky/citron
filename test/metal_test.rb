@@ -296,13 +296,13 @@ class MetalGenerationTest < Minitest::Test
     path = ENV['CITRON_METAL_MODEL']
     skip unless path && defined?(MetalDevice) && defined?(CPUDevice)
     require_relative '../lib/citron/metal'
-    target = MetalTarget.new(GGUF.new(path),128,16,Sampling.new(temperature:0),cpu_threads:4,gpu_experts:4)
+    threads = [CPUDevice.performance_cores+2,64].min
+    target = MetalTarget.new(GGUF.new(path),128,16,Sampling.new(temperature:0),cpu_threads:threads,gpu_experts:4)
     dev = target.instance_variable_get(:@device)
     offset = target.instance_variable_get(:@graph).logits*4
     source = MetalGraph.expert_source
-    skip 'system-scope handoff unavailable' if dev.metal_experts.zero?
     assert_equal 4,dev.metal_experts
-    dev.ffn_schedule = 'serial' # Enable per-layer timing with the four-worker CPU baseline.
+    dev.ffn_schedule = 'serial' # Enable per-layer timing with the CPU baseline.
     assert_raises(ArgumentError) { dev.enable_metal_experts(9,source) }
     assert dev.enable_metal_experts(0,source)
     run = lambda do
@@ -332,18 +332,30 @@ class MetalGenerationTest < Minitest::Test
     assert_equal dev.ffn_ns,times.sum
     assert_equal 40,receive.size
     assert receive.zip(times).all? { |wait,total| wait>0 && wait<=total }
-    # Corrupt the echo, then let the echo pass but reject the first real
-    # request. In the latter case the CPU must finish even that first token.
+    # Stop three times on the same request, both at the first attention
+    # and at the expert following it. Only the missing work may be replayed.
+    restart = source.sub('ready = request == seq;', <<~METAL)
+      ready = request == seq;
+      if (ready && ((seq == 84 && flags[2]++ < 3) || (seq == 4 && flags[3]++ < 3)))
+          ready = 0;
+    METAL
+    assert dev.enable_metal_experts(4,restart)
+    assert hybrid == run.call, 'restarting Metal changed logits'
+    assert_equal 4,dev.metal_experts
+    # Corrupt the startup echo, then drop real replies. A lost reply
+    # must fail the forward pass without changing the configured split.
     refute dev.enable_metal_experts(4,source.sub('dst[i] = src[i];','dst[i] = 0;'))
-    fault = source.sub('ready = request == seq;', 'ready = request == seq && input[0] == as_type<uint>(seq * 2048.0f);')
-    assert dev.enable_metal_experts(4,fault)
-    assert cpu == run.call, 'fallback changed CPU logits'
-    assert_equal 0,dev.metal_experts
-    # Accept expert transfers, fail at the first attention request.
-    fault = source.sub('ready = request == seq;', 'ready = request == seq && args.y <= 2056;')
-    assert dev.enable_metal_experts(4,fault)
-    assert cpu == run.call, 'attention fallback changed CPU logits'
-    assert_equal 0,dev.metal_experts
+    # Helpers sleeping on the next shared expert must also leave on error.
+    dev.ffn_schedule = 'helpers' if threads>CPUDevice.performance_cores
+    [84,4,40].each do |seq|
+      fault = source.sub('flags[32] = seq;', "if (seq != #{seq}) flags[32] = seq;")
+      assert dev.enable_metal_experts(4,fault)
+      error = assert_raises(RuntimeError) { run.call }
+      assert_equal seq==84 ? 'Metal attention reply missing' : 'Metal expert reply missing',error.message
+      assert_equal 4,dev.metal_experts
+    end
+    assert dev.enable_metal_experts(4,source)
+    assert hybrid == run.call
   ensure
     target&.close
   end

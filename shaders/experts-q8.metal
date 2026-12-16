@@ -182,10 +182,12 @@ inline void down_q8(device const float *w, device float *a, constant uint *p,
     uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]
 #define GATE(NAME,F,N) \
 kernel void NAME(ARGS) { \
+    if (as_type<uint>(a[0])) return; \
     gate_q8<F,N>(w,a,p,0,tg,sg,lane,uint(a[p[4]+tg/(64/N)])); \
 }
 #define DOWN(NAME,F,N) \
 kernel void NAME(ARGS) { \
+    if (as_type<uint>(a[0])) return; \
     down_q8<F,N>(w,a,p,tg,sg,lane); \
 }
 GATE(moe_gate_iq1_s,IQ1S,4)
