@@ -74,15 +74,15 @@ All weights use the CPU decoder's layout, packed in memory at load without chang
 
 ### Automatic expert split
 
-With `--gpu-experts auto`, Metal runs attention and starts with four of the eight routed experts per layer. Citron tries five after 16 target forwards and continues in that direction while throughput improves. At a decline or a boundary it turns around at the better split and doubles the window, first to 32 forwards and then to 64. Each split keeps its total committed tokens and elapsed decode time across the search. The rate excludes output callbacks. MTP verification counts as one forward and commits one or two tokens.
+With `--gpu-experts auto`, Metal runs attention and the CPU initially handles all eight routed experts per layer. Every 32 target forwards, Citron moves one more routed expert to Metal until it has tried two splits beyond the fastest so far or reached eight. It measures the three fastest splits for another 32 forwards each and selects the highest throughput over the full 64 forwards per finalist. Throughput is total committed tokens divided by total decode time, excluding output callbacks. Each MTP verification counts as one forward and commits one or two tokens.
 
-At 64 forwards per window, Citron checks the immediate neighbors of the fastest split measured at that window size. If a neighbor wins, Citron checks the newly exposed neighbor. Each split gets at most one full 64-forward window. Once both available neighbors have been checked, the decoder keeps the winning split and stops timing. The server shares one search across requests and sessions.
+The server keeps the tuner state across requests and sessions. After selecting a split, Citron compares the median throughput of the last three 32-forward windows with the median of the preceding four. A change of at least 20% in either direction restarts the search from zero GPU experts with fresh measurements. Citron reports each measurement during the search, the selected split and any restart on stderr. The counts cover only routed experts. The shared expert stays on the CPU.
 
 Auto keeps attention on Metal even at zero routed experts. Use `--gpu-experts 0` for CPU-only decode or `--gpu-experts N` with 1–8 for a fixed hybrid split.
 
 #### Python decode at 65,024 prompt tokens
 
-Two sweeps in opposite orders measured all nine hybrid splits, including zero with Metal attention. Each sweep included an independent search starting at four. Fixed and post-search runs timed the same 128 greedy tokens after the anchor. Searches retained their state across replays of up to 128 forwards from the same prefill checkpoint. All outputs matched the reference. Throughput in tokens/s pools elapsed time and token counts across the two runs.
+These measurements used the earlier search that started at four GPU experts. Two sweeps in opposite orders measured all nine hybrid splits, including zero with Metal attention. Each sweep included an independent search. Fixed and post-search runs timed the same 128 greedy tokens after the anchor. Searches retained their state across replays of up to 128 forwards from the same prefill checkpoint. All outputs matched the reference. Throughput in tokens/s pools elapsed time and token counts across the two runs.
 
 | CPU workers | MTP | Fastest fixed split | Fixed tok/s | Auto picks | During search | After search |
 |---:|:---|---:|---:|:---|---:|---:|

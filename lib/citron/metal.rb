@@ -36,55 +36,79 @@ module Citron
   end
 
   class MetalTarget
-    # Tune once per decoder, across requests. A verification forward may
-    # commit two tokens, so compare total tokens divided by total time.
+    # Keep the search across requests. MTP can commit two tokens per
+    # forward, so rank splits by total committed tokens / total decode time.
     class ExpertSplit
       attr_reader :count, :settled
 
-      def initialize(count=4)
-        @count = count
-        @step = count==8 ? -1 : 1
-        @window = 16
-        @forwards = 0
-        @tokens = Array.new(9,0)
-        @elapsed = Array.new(9,0.0)
-        @confirmed = {}
+      def initialize
+        start_search
       end
 
       def observe(tokens,elapsed)
-        @tokens[@count] += tokens
-        @elapsed[@count] += elapsed
+        @tokens += tokens
+        @elapsed += elapsed
         @forwards += 1
-        return if @forwards<@window
+        return if @forwards<32
 
-        @forwards = 0
-        rate = @tokens[@count].fdiv(@elapsed[@count])
-        if @window==64
-          # Keep the earlier samples, but only settle on a split after it
-          # and both available neighbors have had a full 64-forward window.
-          @confirmed[@count] = rate
-          @count = @confirmed.max_by { |_,score| score }.first
-          [@count+@step,@count-@step].each do |neighbor|
-            next unless neighbor.between?(0,8) && !@confirmed.key?(neighbor)
-            @count = neighbor
+        if @settled
+          monitor(@tokens.fdiv(@elapsed))
+        else
+          @total_tokens[@count] += @tokens
+          @total_time[@count] += @elapsed
+          check_split
+        end
+        @tokens = @elapsed = @forwards = 0
+      end
+
+      private
+
+      def start_search
+        @count = 0
+        @settled = false
+        @tokens = @elapsed = @forwards = 0
+        @total_tokens = Array.new(9,0)
+        @total_time = Array.new(9,0.0)
+        @finalists = nil
+      end
+
+      def rate(i) = @total_tokens[i].fdiv(@total_time[i])
+      def split = "#{8-@count} CPU / #{@count} GPU"
+
+      def check_split
+        warn 'Checking expert split %s, %.2f tok/s over %d forwards' % [split,rate(@count),@finalists ? 64 : 32]
+        unless @finalists
+          # Allow one dip before stopping the scan. Give the three fastest
+          # splits another window each and pool both windows for the decision.
+          ranked = (0..@count).sort_by { |i| -rate(i) }
+          if @count<8 && @count-ranked.first<2
+            @count += 1
             return
           end
-          @settled = true
+          @finalists = ranked.first(3)
+          @pending = @finalists.dup
+        end
+        unless @pending.empty?
+          @count = @pending.shift
           return
         end
+        @count = @finalists.max_by { |i| rate(i) }
+        @settled = true
+        @rates = []
+        warn 'Settled on expert split %s, %.2f tok/s' % [split,rate(@count)]
+      end
 
-        # Walk uphill. On a decline or boundary, turn around at the
-        # better split and double the window for the next pass.
-        if @previous && rate<=@previous
-          @count -= @step
-        elsif (@count+@step).between?(0,8)
-          @previous = rate
-          @count += @step
-          return
-        end
-        @previous = nil
-        @step = -@step
-        @window *= 2
+      def monitor(rate)
+        @rates << rate
+        return if @rates.size<7
+        # Compare the median of the last three windows with the preceding four.
+        earlier = @rates.first(4).sort
+        baseline = (earlier[1]+earlier[2])*0.5
+        recent = @rates.last(3).sort[1]
+        @rates.shift
+        return if recent>baseline*0.8 && recent<baseline*1.2
+        warn 'Restarting expert split search at 8 CPU / 0 GPU, %.2f to %.2f tok/s' % [baseline,recent]
+        start_search
       end
     end
 
@@ -106,7 +130,9 @@ module Citron
       end
       if gpu_experts==:auto
         @split = ExpertSplit.new if cpu_threads && cpu_threads>=2
-        gpu_experts = @split ? @split.count : 0
+        # A zero argument disables Metal attention too. Enable hybrid
+        # decode first, then set the initial split before the first forward.
+        gpu_experts = @split ? 8 : 0
       end
       raise ArgumentError, 'expected :auto or 0..8 GPU experts' unless gpu_experts.is_a?(Integer) && gpu_experts.between?(0,8)
       if gpu_experts>0
@@ -132,12 +158,13 @@ module Citron
           @split = nil
           warn 'Metal handoff unavailable, using CPU decode'
         end
+        @cpu_device.metal_experts = @split.count if @split
         @graph.cpu_mtp(@cpu_device) if mtp
       end
       # Single-token steps, drafts and verification run here.
       @device = @cpu_device || @gpu
       backend = @cpu ? "Metal prefill, CPU decode (#{cpu_threads} threads)" : "Metal"
-      if @cpu && @cpu_device.metal_experts>0
+      if @split || (@cpu && @cpu_device.metal_experts>0)
         count = @split ? "auto (starting at #{@split.count})" : @cpu_device.metal_experts
         backend += ", Metal attention (#{cpu_attention} queries), #{count} Metal experts (Q8_K activations)"
       elsif @cpu
@@ -267,7 +294,6 @@ module Citron
     def tune_experts(start,tokens)
       @split.observe(tokens,Process.clock_gettime(Process::CLOCK_MONOTONIC_RAW)-start)
       @device.metal_experts = @split.count if @split.count!=@device.metal_experts
-      @split = nil if @split.settled
     end
 
     def propose(anchor,sampling)
