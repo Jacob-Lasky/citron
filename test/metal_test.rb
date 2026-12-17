@@ -340,7 +340,12 @@ class MetalGenerationTest < Minitest::Test
           ready = 0;
     METAL
     assert dev.enable_metal_experts(4,restart)
-    assert hybrid == run.call, 'restarting Metal changed logits'
+    _, warnings = capture_subprocess_io do
+      assert hybrid == run.call, 'restarting Metal changed logits'
+    end
+    [84,4].each do |seq|
+      assert_operator warnings.scan("timed out waiting for request #{seq}, restarting").size, :>=, 9
+    end
     assert_equal 4,dev.metal_experts
     # Corrupt the startup echo, then drop real replies. A lost reply
     # must fail the forward pass without changing the configured split.

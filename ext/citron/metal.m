@@ -291,6 +291,7 @@ static int wait_output(CitronHybrid *h, unsigned seq) {
         // sequence number are already in the mailbox.
         if (*(uint32_t *)h->scratch.contents != seq)
             return 0;
+        fprintf(stderr, "citron: Metal worker timed out waiting for request %u, restarting\n", seq);
         @autoreleasepool {
             encode_hybrid(h, seq);
         }
