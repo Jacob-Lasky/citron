@@ -1776,8 +1776,9 @@ void citron_pack_weights(char *base, size_t bytes, VALUE list) {
     }
     dispatch_apply(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
       void *tmp = malloc(4 * 8192 * 4);
-      if (tmp)
-          pack_job(jobs + i, tmp);
+      if (!tmp)
+          abort();
+      pack_job(jobs + i, tmp);
       free(tmp);
     });
     free(jobs);
