@@ -85,9 +85,9 @@ parser = OptionParser.new do |opts|
       request_defaults[:cpu_threads] = v
     end
     opts.on('--gpu-decode', 'Decode on Metal instead of the CPU') { request_defaults[:cpu_threads] = false }
-    opts.on('--gpu-experts N', Integer, 'Run attention and N routed experts on Metal (1..8, 0 disables, requires at least 2 CPU threads)') do |n|
-      raise OptionParser::InvalidArgument, 'expected 0..8 GPU experts' unless n.between?(0,8)
-      request_defaults[:gpu_experts] = n
+    opts.on('--gpu-experts N', 'Metal attention and routed experts (auto by default, 1..8 fixed, 0 disables)') do |n|
+      raise OptionParser::InvalidArgument, 'expected auto or 0..8 GPU experts' unless /\A(auto|[0-8])\z/.match?(n)
+      request_defaults[:gpu_experts] = n=='auto' ? :auto : n.to_i
     end
     opts.on('--cpu-attention MODE', %w[int8 fp32], 'CPU decoding attention queries: int8 (default) or fp32') do |v|
       request_defaults[:cpu_attention] = v.to_sym
@@ -111,10 +111,10 @@ abort "missing required option: --model PATH\n#{parser}" unless model
 abort parser.to_s unless ARGV.empty?
 abort '--max-output-tokens must be positive' if limit && !limit.positive?
 abort '--context-size must be positive' unless context_size.positive?
-if request_defaults.fetch(:gpu_experts, 0).positive?
+if request_defaults.fetch(:gpu_experts, 0)!=0
   threads = request_defaults[:cpu_threads]
   abort '--gpu-experts cannot be combined with --gpu-decode' if threads == false
-  abort '--gpu-experts requires at least 2 CPU threads' if threads && threads < 2
+  abort '--gpu-experts requires at least 2 CPU threads' if threads && threads < 2 && request_defaults[:gpu_experts]!=:auto
 end
 
 begin

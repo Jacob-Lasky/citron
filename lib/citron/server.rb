@@ -102,7 +102,7 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   cache_storage: CACHE_STORAGE, mmproj: nil, model_id: nil, mtp: false, cpu_threads: nil, cpu_attention: nil, gpu_experts: 0,
+                   cache_storage: CACHE_STORAGE, mmproj: nil, model_id: nil, mtp: false, cpu_threads: nil, cpu_attention: nil, gpu_experts: :auto,
                    reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
       if defined?(MetalDevice)
         raise ArgumentError, 'Metal context must be 1..262144' unless context_size.between?(1,262144)

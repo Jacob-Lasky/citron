@@ -1,8 +1,8 @@
 # Citron on MacBook Pro
 
-These measurements use a MacBook Pro with an M4 Pro (8 performance cores, 16-core GPU) and 24 GB of memory, running Qwen4-35B-A3B UD-IQ1_S with the default 64K-token context unless noted. Metal processes the prompt and the CPU generates the response in the same memory.
+These measurements use a MacBook Pro with an M4 Pro (8 performance cores, 16-core GPU) and 24 GB of memory, running Qwen4-35B-A3B UD-IQ1_S with the default 64K-token context unless noted. Metal processes the prompt. The CPU and GPU share the packed weights during generation.
 
-## Current throughput
+## CPU and Metal baselines
 
 All rows come from fresh CLI launches at commit `c8ae056`. INT8 attention, now the default, ran with the equivalent `CITRON_CPU_QK=sdot`, before `--cpu-attention` replaced that variable.
 
@@ -12,7 +12,7 @@ The 45-token prime-number prompt from [the CPU measurements](#cpu-generation-on-
 
 | Generation | Decode | Decode with `--mtp` | MTP accepted |
 | --- | ---: | ---: | ---: |
-| CPU, INT8 attention (default) | 74.98 | 86.67 | 59/67 |
+| CPU, INT8 attention | 74.98 | 86.67 | 59/67 |
 | CPU, FP32 attention | 74.13 | 83.34 | 59/67 |
 | Metal (`--gpu-decode`) | 59.76 | 57.97 | 59/67 |
 
@@ -24,7 +24,7 @@ The frozen English and Python prompts from [the reproduction instructions](bench
 
 | Configuration | English prefill | English decode | Python prefill | Python decode |
 | --- | ---: | ---: | ---: | ---: |
-| CPU, INT8 attention (default) | 613.4 | 62.72 | 613.0 | 63.21 |
+| CPU, INT8 attention | 613.4 | 62.72 | 613.0 | 63.21 |
 | CPU, FP32 attention | 612.7 | 60.36 | 613.0 | 60.52 |
 | CPU, INT8 attention, MTP | 602.2 | 56.98 | 602.0 | 64.69 |
 | CPU, FP32 attention, MTP | 601.1 | 55.42 | 601.8 | 64.19 |
@@ -36,7 +36,7 @@ With MTP, Metal also runs the drafter over the prompt, which costs about 2% of p
 
 ### Beyond 64K
 
-`--context-size` accepts up to 262,144 tokens. Each additional 64K tokens of capacity costs about 0.75 GB for the KV cache and pooled indexer keys, allocated at startup. Joining the English and Python texts gave a 130,026-token prompt. In a 262,144-token window it prefilled at 594 tokens/s and decoded 128 greedy tokens at 45.17 tokens/s with the default settings. macOS reported a peak memory footprint of 12.55 GB. Pool scoring and selection grow with the context, which accounts for most of the slower decoding.
+`--context-size` accepts up to 262,144 tokens. Each additional 64K tokens of capacity costs about 0.75 GB for the KV cache and pooled indexer keys, allocated at startup. Joining the English and Python texts gave a 130,026-token prompt. In a 262,144-token window it prefilled at 594 tokens/s and decoded 128 greedy tokens at 45.17 tokens/s with CPU decode. macOS reported a peak memory footprint of 12.55 GB. Pool scoring and selection grow with the context, which accounts for most of the slower decoding.
 
 To reproduce, prepare the prompts as described in [benchmark.md](benchmark.md#reproduce-the-iq3_xxs-results), then run:
 
@@ -46,7 +46,7 @@ bin/citron --raw-prompt --model "$model" --context-size 65536 --max-output-token
     < build/verifier/strata-code.prompt
 ```
 
-Add `--cpu-attention fp32`, `--mtp` or `--gpu-decode` for the other rows, and use `strata-english.prompt` for English.
+Use `--gpu-experts 0` for the CPU rows above, adding `--cpu-attention fp32` or `--mtp` as indicated. Use `--gpu-decode` for the Metal row and `strata-english.prompt` for English.
 
 ## Build and use
 
@@ -60,7 +60,7 @@ echo 'Write a Ruby method that adds two numbers.' | bin/citron --model "$model" 
 ruby test/metal_test.rb "$model"
 ```
 
-On macOS, Metal processes the prompt and the CPU generates the response, one worker per performance core. Both work in the same memory, so the handoff copies nothing. Use `--cpu-threads N` to change the worker count, or `--gpu-decode` to generate on Metal as well. CPU generation needs ARM dot product and BF16 support. Ordinary decoding skips the MTP weights and state. Add `--mtp` to try a single speculative token per step. This costs about 610 MiB extra at 65,536 tokens. For HTTP serving install the `webrick` gem, run `rake chat_ui` and start `bin/citron --model "$model" --listen`. The DFlash2, three-pass adapter and LangFix options in the [README](README.md) require Vulkan.
+On macOS the CLI and server default to `--gpu-experts auto`. The CPU uses one worker per performance core. Use `--cpu-threads N` to change the worker count or `--gpu-decode` for full Metal generation. CPU generation needs ARM dot product and BF16 support. Ordinary decoding skips the MTP weights and state. Add `--mtp` to try a single speculative token per step. This costs about 610 MiB extra at 65,536 tokens. For HTTP serving install the `webrick` gem, run `rake chat_ui` and start `bin/citron --model "$model" --listen`. The DFlash2, three-pass adapter and LangFix options in the [README](README.md) require Vulkan.
 
 The server accepts concurrent clients and processes one generation at a time. Set `prompt_cache_key` or the `X-Conversation-ID` header to identify a conversation across requests. Without a key, Citron matches sessions by prompt prefix. `--cache-sessions` defaults to four, including the active session.
 
@@ -72,7 +72,32 @@ Metal uses one shared allocation for packed weights. The 32 MiB n-gram cache and
 
 All weights use the CPU decoder's layout, packed in memory at load without changing either file, and the Metal kernels read the same layout. The CPU kernels quantize activations, so greedy outputs can differ from `--gpu-decode`. See the [CPU measurements](#cpu-generation-on-m4-pro) and the [MTP comparison](#cpu-mtp-on-m4-pro).
 
-CPU generation quantizes attention queries to INT8 for faster scoring with ARM dot products. With `--gpu-experts N` for N above zero, Metal computes attention for both KV heads and rounds queries to the same INT8 grid. Use `--cpu-attention fp32` to keep float32 queries in either mode. Full Metal generation (`--gpu-decode`) always uses float32 queries. See the [speed and prediction comparison](#q8-query-key-scores-on-cpu).
+### Automatic expert split
+
+With `--gpu-experts auto`, Metal runs attention and starts with four of the eight routed experts per layer. Citron tries five after 16 target forwards and continues in that direction while throughput improves. At a decline or a boundary it turns around at the better split and doubles the window, first to 32 forwards and then to 64. Each split keeps its total committed tokens and elapsed decode time across the search. The rate excludes output callbacks. MTP verification counts as one forward and commits one or two tokens.
+
+At 64 forwards per window, Citron checks the immediate neighbors of the fastest split measured at that window size. If a neighbor wins, Citron checks the newly exposed neighbor. Each split gets at most one full 64-forward window. Once both available neighbors have been checked, the decoder keeps the winning split and stops timing. The server shares one search across requests and sessions.
+
+Auto keeps attention on Metal even at zero routed experts. Use `--gpu-experts 0` for CPU-only decode or `--gpu-experts N` with 1–8 for a fixed hybrid split.
+
+#### Python decode at 65,024 prompt tokens
+
+Two sweeps in opposite orders measured all nine hybrid splits, including zero with Metal attention. Each sweep included an independent search starting at four. Fixed and post-search runs timed the same 128 greedy tokens after the anchor. Searches retained their state across replays of up to 128 forwards from the same prefill checkpoint. All outputs matched the reference. Throughput in tokens/s pools elapsed time and token counts across the two runs.
+
+| CPU workers | MTP | Fastest fixed split | Fixed tok/s | Auto picks | During search | After search |
+|---:|:---|---:|---:|:---|---:|---:|
+| 2 | Off | 7 | 44.24 | 7, 7 | 42.82 | 44.26 |
+| 2 | On | 7 | 43.39 | 7, 7 | 38.83 | 43.30 |
+| 4 | Off | 5 | 66.12 | 6, 6 | 61.75 | 59.79 |
+| 4 | On | 6 | 68.27 | 6, 6 | 65.70 | 68.71 |
+| 6 | Off | 6 | 65.17 | 6, 4 | 63.47 | 60.71 |
+| 6 | On | 4 | 81.22 | 5, 5 | 78.00 | 81.94 |
+| 8 | Off | 3 | 81.47 | 4, 3 | 78.45 | 81.53 |
+| 8 | On | 4 | 94.03 | 4, 4 | 87.21 | 92.89 |
+
+The search took 288–352 tokens without MTP and 533–770 with MTP. Throughput varied even at a fixed split. With four workers and MTP off, both searches picked six because it ran faster than five during the search. Five won both fixed sweeps. The eight-worker session logged 33 Metal worker restarts.
+
+CPU generation quantizes attention queries to INT8 for faster scoring with ARM dot products. In hybrid mode, Metal computes attention for both KV heads and rounds queries to the same INT8 grid. Use `--cpu-attention fp32` to keep float32 queries in either mode. Full Metal generation (`--gpu-decode`) always uses float32 queries. See the [speed and prediction comparison](#q8-query-key-scores-on-cpu).
 
 ## Earlier measurements
 

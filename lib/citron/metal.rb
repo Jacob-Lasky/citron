@@ -36,6 +36,58 @@ module Citron
   end
 
   class MetalTarget
+    # Tune once per decoder, across requests. A verification forward may
+    # commit two tokens, so compare total tokens divided by total time.
+    class ExpertSplit
+      attr_reader :count, :settled
+
+      def initialize(count=4)
+        @count = count
+        @step = count==8 ? -1 : 1
+        @window = 16
+        @forwards = 0
+        @tokens = Array.new(9,0)
+        @elapsed = Array.new(9,0.0)
+        @confirmed = {}
+      end
+
+      def observe(tokens,elapsed)
+        @tokens[@count] += tokens
+        @elapsed[@count] += elapsed
+        @forwards += 1
+        return if @forwards<@window
+
+        @forwards = 0
+        rate = @tokens[@count].fdiv(@elapsed[@count])
+        if @window==64
+          # Keep the earlier samples, but only settle on a split after it
+          # and both available neighbors have had a full 64-forward window.
+          @confirmed[@count] = rate
+          @count = @confirmed.max_by { |_,score| score }.first
+          [@count+@step,@count-@step].each do |neighbor|
+            next unless neighbor.between?(0,8) && !@confirmed.key?(neighbor)
+            @count = neighbor
+            return
+          end
+          @settled = true
+          return
+        end
+
+        # Walk uphill. On a decline or boundary, turn around at the
+        # better split and double the window for the next pass.
+        if @previous && rate<=@previous
+          @count -= @step
+        elsif (@count+@step).between?(0,8)
+          @previous = rate
+          @count += @step
+          return
+        end
+        @previous = nil
+        @step = -@step
+        @window *= 2
+      end
+    end
+
     attr_reader :tokens, :state_bytes
     attr_writer :sampling
     def position = @tokens.size
@@ -46,14 +98,20 @@ module Citron
     # query quantization on both processors.
     CPU_ATTENTION = {int8: :sdot, fp32: :group}.freeze
     def initialize(model,capacity,batch,sampling,mtp:false,cpu_threads:nil,cpu_attention: :int8,gpu_experts:0)
-      raise ArgumentError, 'expected 0..8 GPU experts' unless gpu_experts.is_a?(Integer) && gpu_experts.between?(0,8)
-      raise ArgumentError, '--gpu-experts requires CPU decoding' if gpu_experts>0 && !cpu_threads
       if cpu_threads
         raise ArgumentError, 'CPU decoding requires ARM dot product and BF16' unless defined?(CPUDevice)
         qk = CPU_ATTENTION.fetch(cpu_attention.to_sym) { raise ArgumentError, 'expected int8 or fp32 CPU attention' }
         cpu_threads = CPUDevice.performance_cores if cpu_threads == :auto
         raise ArgumentError, 'expected 1..64 CPU threads' unless cpu_threads.between?(1,64)
-        raise ArgumentError, '--gpu-experts requires at least 2 CPU threads' if gpu_experts>0 && cpu_threads<2
+      end
+      if gpu_experts==:auto
+        @split = ExpertSplit.new if cpu_threads && cpu_threads>=2
+        gpu_experts = @split ? @split.count : 0
+      end
+      raise ArgumentError, 'expected :auto or 0..8 GPU experts' unless gpu_experts.is_a?(Integer) && gpu_experts.between?(0,8)
+      if gpu_experts>0
+        raise ArgumentError, '--gpu-experts requires CPU decoding' unless cpu_threads
+        raise ArgumentError, '--gpu-experts requires at least 2 CPU threads' if cpu_threads<2
       end
       @mtp, @cpu = mtp, !!cpu_threads
       @sampling, @batch, @capacity = sampling, batch, capacity
@@ -70,7 +128,9 @@ module Citron
         @cpu_device = CPUDevice.attach(@gpu,capacity,cpu_threads,@graph.cpu_commands(true),@graph.cpu_commands(false).size)
         @cpu_device.attention_mode = qk
         if gpu_experts>0 && !@cpu_device.enable_metal_experts(gpu_experts,MetalGraph.expert_source)
-          raise 'Metal handoff unavailable for --gpu-experts'
+          raise 'Metal handoff unavailable for --gpu-experts' unless @split
+          @split = nil
+          warn 'Metal handoff unavailable, using CPU decode'
         end
         @graph.cpu_mtp(@cpu_device) if mtp
       end
@@ -78,7 +138,8 @@ module Citron
       @device = @cpu_device || @gpu
       backend = @cpu ? "Metal prefill, CPU decode (#{cpu_threads} threads)" : "Metal"
       if @cpu && @cpu_device.metal_experts>0
-        backend += ", Metal attention (#{cpu_attention} queries), #{@cpu_device.metal_experts} Metal experts (Q8_K activations)"
+        count = @split ? "auto (starting at #{@split.count})" : @cpu_device.metal_experts
+        backend += ", Metal attention (#{cpu_attention} queries), #{count} Metal experts (Q8_K activations)"
       elsif @cpu
         backend += ", #{cpu_attention} attention"
       end
@@ -162,9 +223,11 @@ module Citron
         yield anchor
         emitted += 1
         break if emitted==limit
+        start = Process.clock_gettime(Process::CLOCK_MONOTONIC_RAW) if @split
         sampling = sampling.after_token(anchor)
         if !@mtp || position+2>@capacity || emitted+1==limit
           anchor = sampling.sample(step(anchor),rng)
+          tune_experts(start,1) if @split
           next
         end
 
@@ -181,6 +244,7 @@ module Citron
           # Add the accepted proposal to MTP's KV using the anchor's target residual.
           draft(position-2,1,false,skip:1)
           remember(1)
+          tune_experts(start,2) if @split
           break if Vocab.eog?(vocab,proposal)
           yield proposal
           emitted += 1
@@ -191,6 +255,7 @@ module Citron
           @embedding.restore(history)
           @embedding.advance_history(anchor)
           remember(0)
+          tune_experts(start,1) if @split
         end
         anchor = following
       end
@@ -198,6 +263,12 @@ module Citron
     end
 
     private
+
+    def tune_experts(start,tokens)
+      @split.observe(tokens,Process.clock_gettime(Process::CLOCK_MONOTONIC_RAW)-start)
+      @device.metal_experts = @split.count if @split.count!=@device.metal_experts
+      @split = nil if @split.settled
+    end
 
     def propose(anchor,sampling)
       @device.write(@graph.input*4,@embedding.main(anchor))

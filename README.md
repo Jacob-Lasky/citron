@@ -2,19 +2,20 @@
 
 This branch is a port of Citron that targets the MacBook Pro (M4 Pro, 24 GB) running Qwen4-35B-A3B-UD-IQ1_S with about 10 GB of memory footprint. Short prompts decode at up to 87 tokens/s with MTP on.
 
-Throughput (tokens/s) with 65,024-token prompts in a 64K window:
+CPU-only decode baseline (`--gpu-experts 0`), in tokens/s with 65,024-token prompts in a 64K window:
 
 | Configuration | English prefill | English decode | Python prefill | Python decode |
 | --- | ---: | ---: | ---: | ---: |
-| Default (INT8 attention) | 613.4 | 62.72 | 613.0 | 63.21 |
+| INT8 attention | 613.4 | 62.72 | 613.0 | 63.21 |
 | `--cpu-attention fp32` | 612.7 | 60.36 | 613.0 | 60.52 |
 | `--mtp` | 602.2 | 56.98 | 602.0 | 64.69 |
 | `--mtp --cpu-attention fp32` | 601.1 | 55.42 | 601.8 | 64.19 |
 
 Features:
 
-- The GPU does the prefill and the CPU generates the tokens. Weights are shared in the main memory.
-- Use `--gpu-experts N` (1–8, default 0 disables it) to run attention and N routed experts per layer on Metal during CPU decode. Try `--gpu-experts 4 --mtp` on the M4 Pro. Hybrid decode requires at least two CPU threads. Metal computes QK, softmax and the weighted value sum for both KV heads. The CPU selects KV pools, routes experts, runs the shared expert and drafts MTP proposals. The routed experts use the same Q8_K activations and integer dot products as the CPU. Metal attention can change token choices due to rounding. If Metal stops waiting for input, Citron resubmits the remaining work when the input is ready. If the startup check fails or Metal cannot complete a request, Citron reports an error.
+- Metal handles prefill. By default, the CLI and server use hybrid decode (`--gpu-experts auto`). Metal runs attention and starts with four of the eight routed experts per layer. Citron [tunes the split once per decoder](benchmark-macbook.md#automatic-expert-split). The server carries the search and its result across requests. The CPU handles the remaining experts, including the shared expert, KV pool selection, routing and MTP drafting.
+- Use `--gpu-experts N` to fix the number of routed experts on Metal (1–8), or `--gpu-experts 0` for CPU-only decode. Hybrid splits use the same Q8_K integer arithmetic. Switching between CPU and Metal attention can change token choices due to rounding.
+- Auto falls back to CPU decode with one worker or if the startup check fails. A fixed positive split requires at least two CPU workers and a successful check. Citron resubmits work if Metal stops waiting for input and reports an error if the request cannot complete.
 - Use `--gpu-decode` for full Metal decode. It uses integer dot products for IQ1_S gate and up projections and floating-point activations for the remaining expert projections. This can change token choices.
 - 9.5 GiB peak at 64K context, mostly the 8.4 GiB of weights. The n-gram table and token embeddings stay on the SSD.
 - Contexts up to 256K, about 0.7 GiB more per 64K.

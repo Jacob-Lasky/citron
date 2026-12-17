@@ -64,7 +64,7 @@ module Citron
     attr_reader :cached_tokens
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
-                   storage: CACHE_STORAGE, images: nil, metal: false, mtp: false, cpu_threads: nil, cpu_attention: :int8, gpu_experts: 0)
+                   storage: CACHE_STORAGE, images: nil, metal: false, mtp: false, cpu_threads: nil, cpu_attention: :int8, gpu_experts: :auto)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       @file_backed = storage == :file

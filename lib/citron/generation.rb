@@ -5,7 +5,7 @@ module Citron
   module Generation
     extend self
 
-    def run(path, prompt, limit=nil, context_size: nil, cpu_threads: nil, cpu_attention: nil, gpu_experts: 0, mtp: false, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
+    def run(path, prompt, limit=nil, context_size: nil, cpu_threads: nil, cpu_attention: nil, gpu_experts: :auto, mtp: false, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
             seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil, **sampling_options)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
       sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
@@ -31,7 +31,7 @@ module Citron
       raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
     end
 
-    def generate(model, vocab, ids, limit, sampling:, capacity:, cpu_threads: nil, cpu_attention: nil, gpu_experts: 0, mtp: false, draft: nil, langfix: false, looped: nil, seed: draft ? 42 : 1,
+    def generate(model, vocab, ids, limit, sampling:, capacity:, cpu_threads: nil, cpu_attention: nil, gpu_experts: :auto, mtp: false, draft: nil, langfix: false, looped: nil, seed: draft ? 42 : 1,
                  gpu_index: nil, prefill_batch: nil, dflash2_width: nil, dflash2_confidence: nil,
                  dflash2_adaptive: nil, start: clock, &emit)
       raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
