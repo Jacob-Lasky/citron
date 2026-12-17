@@ -11,7 +11,10 @@
 
 // Metal objects are held by a single Ruby-owned session. Only one command
 // buffer may be in flight. The CPU can prepare the next row batch meanwhile.
-@interface CitronDevice : NSObject
+@interface CitronDevice : NSObject {
+  @public
+    int transferring;
+}
 @property id<MTLDevice> device;
 @property id<MTLCommandQueue> queue;
 @property id<MTLLibrary> library;
@@ -31,16 +34,22 @@ static void destroy(void *ptr) {
 static const rb_data_type_t device_type = {
     "Citron::MetalDevice", {NULL, destroy}, NULL, NULL, RUBY_TYPED_FREE_IMMEDIATELY};
 
-static CitronDevice *get_device(VALUE self) {
+static void *device_ptr(VALUE self) {
     void *ptr = rb_check_typeddata(self, &device_type);
     if (!ptr)
         rb_raise(rb_eIOError, "Metal session closed");
-    return (__bridge CitronDevice *)ptr;
+    if (((__bridge CitronDevice *)ptr)->transferring)
+        rb_raise(rb_eIOError, "Metal session busy");
+    return ptr;
+}
+
+static CitronDevice *get_device(VALUE self) {
+    return (__bridge CitronDevice *)device_ptr(self);
 }
 
 static VALUE close_device(VALUE self) {
     if (RTYPEDDATA_DATA(self)) {
-        destroy(RTYPEDDATA_DATA(self));
+        destroy(device_ptr(self));
         RTYPEDDATA_DATA(self) = NULL;
     }
     return Qnil;
@@ -134,7 +143,8 @@ static VALUE write_arena(VALUE self, VALUE offset, VALUE data) {
 // A Ruby string for a full context would temporarily cost several GiB.
 static VALUE transfer_arena(VALUE self, VALUE file, VALUE position, VALUE offset, VALUE bytes, VALUE restore) {
     size_t n = NUM2SIZET(bytes);
-    citron_transfer_file(NUM2INT(file), NUM2LL(position), region(get_device(self), offset, n), n, RTEST(restore));
+    __unsafe_unretained CitronDevice *d = (__bridge CitronDevice *)device_ptr(self);
+    citron_transfer_file(NUM2INT(file), NUM2LL(position), region(d, offset, n), n, RTEST(restore), &d->transferring);
     return Qnil;
 }
 
