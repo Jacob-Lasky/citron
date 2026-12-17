@@ -13,9 +13,9 @@ typedef struct {
     float *output;
 } CitronAttentionRow;
 
-void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *layers, int count);
+void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *layers);
 void citron_hybrid_close(void *hybrid);
-void citron_hybrid_begin(void *hybrid, int rows, int pos, int quantize);
+void citron_hybrid_begin(void *hybrid, int rows, int pos, int quantize, int count);
 int citron_hybrid_attention(void *hybrid, unsigned layer, const CitronAttentionRow *input);
 void citron_hybrid_send(void *hybrid, unsigned seq, const float *input, const float *ids);
 int citron_hybrid_receive(void *hybrid, unsigned seq, float *output);

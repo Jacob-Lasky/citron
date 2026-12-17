@@ -305,9 +305,11 @@ class MetalGenerationTest < Minitest::Test
     dev.ffn_schedule = 'serial' # Enable per-layer timing with the CPU baseline.
     assert_raises(ArgumentError) { dev.enable_metal_experts(9,source) }
     assert dev.enable_metal_experts(0,source)
-    run = lambda do
+    assert_raises(ArgumentError) { dev.metal_experts = 1 }
+    run = lambda do |counts=nil|
       target.rewind(0,nil)
-      [1,118,235].map do |id|
+      [1,118,235].each_with_index.map do |id,i|
+        dev.metal_experts = counts[i] if counts
         target.step(id)
         dev.read(offset,MetalGraph::VOCAB*4)
       end
@@ -332,6 +334,8 @@ class MetalGenerationTest < Minitest::Test
     assert_equal dev.ffn_ns,times.sum
     assert_equal 40,receive.size
     assert receive.zip(times).all? { |wait,total| wait>0 && wait<=total }
+    [-1,9].each { |n| assert_raises(ArgumentError) { dev.metal_experts = n } }
+    assert hybrid == run.call([8,0,5])
     # Stop three times on the same request, both at the first attention
     # and at the expert following it. Only the missing work may be replayed.
     restart = source.sub('ready = request == seq;', <<~METAL)
@@ -341,7 +345,7 @@ class MetalGenerationTest < Minitest::Test
     METAL
     assert dev.enable_metal_experts(4,restart)
     _, warnings = capture_subprocess_io do
-      assert hybrid == run.call, 'restarting Metal changed logits'
+      assert hybrid == run.call([1,8,4]), 'restarting Metal changed logits'
     end
     [84,4].each do |seq|
       assert_operator warnings.scan("timed out waiting for request #{seq}, restarting").size, :>=, 9

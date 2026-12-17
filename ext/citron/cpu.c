@@ -594,9 +594,9 @@ static int shared_gate_rows(const CPU *d, const Command *gate, int nt) {
 
 static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned layer) {
     int helpers = d->schedule == HELPERS;
-    int gpu = d->offload;
-    int routed = helpers || gpu ? nt : nt - 1;
-    int tail = gpu ? gpu * 512 : shared_gate_rows(d, c + ROUTED_GATE, nt);
+    int gpu = d->offload ? d->metal_experts : 0;
+    int routed = helpers || d->offload ? nt : nt - 1;
+    int tail = d->offload ? gpu * 512 : shared_gate_rows(d, c + ROUTED_GATE, nt);
     unsigned base = layer * (routed + 1 + helpers);
     if (id == routed) {
         branch_input(d, c + SHARED_GATE, 0, 1, 0);
@@ -631,7 +631,7 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
         }
         // Give each hybrid worker the same fraction of both kinds of
         // weights. Shared rows can start before the routed IDs arrive.
-        if (gpu && !helpers)
+        if (d->offload && !helpers)
             branch_input(d, c + SHARED_GATE, id, nt, 0);
         if (id)
             wait_routed(d, base + 1 + helpers);
@@ -639,12 +639,12 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
     }
     // Only the CPU-only, eight-worker helper schedule gives each routed
     // worker a whole expert from gate through down.
-    if (gpu || !helpers || routed != 8) {
+    if (d->offload || !helpers || routed != 8) {
         if (id < routed)
             atomic_fetch_add_explicit(&d->routed, 1, memory_order_acq_rel);
         wait_routed(d, base + routed + 1 + helpers);
     }
-    if (gpu) {
+    if (d->offload) {
         // The last routed slots belong to Metal.
         int groups = (8 - gpu) * 512;
         routed_projection(d, c + ROUTED_DOWN, 4 * (groups * id / routed), 4 * (groups * (id + 1) / routed), NULL);
@@ -653,7 +653,7 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
             if (id == nt - 1)
                 projection(d, c + SHARED_COEFF, 0, 1);
         }
-        if (id)
+        if (id || !gpu)
             return;
         uint64_t recv_start = d->measure ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
         if (!citron_hybrid_receive(d->hybrid, layer + 1, d->a + c[ROUTED_DOWN].p[2] + groups * 4))
@@ -1151,10 +1151,11 @@ static void *worker_main(void *arg) {
 static void *forward(void *arg) {
     CPU *d = arg;
     int verify = d->verify && d->active == d->verify;
-    d->offload = (d->active == d->cmd || verify) && !d->probe ? d->metal_experts : 0;
+    // An active hybrid forward uses Metal attention even at zero routed experts.
+    d->offload = d->hybrid && (d->active == d->cmd || verify) && !d->probe;
     d->failed_at = NULL;
     if (d->offload)
-        citron_hybrid_begin(d->hybrid, 1 + verify, d->pos, d->attention == SDOT_QK);
+        citron_hybrid_begin(d->hybrid, 1 + verify, d->pos, d->attention == SDOT_QK, d->metal_experts);
     for (int i = 0; i < 32; i++) {
         float freq = powf(1e7f, -i / 32.f);
         for (int row = 0; row <= verify; row++)
@@ -1296,7 +1297,7 @@ static VALUE ffn_layer_ns_cpu(VALUE self) {
     VALUE times = rb_ary_new_capa(40), receive = rb_ary_new_capa(40);
     for (int i = 0; i < 40; i++) {
         rb_ary_push(times, ULL2NUM(d->ffn_layer_ns[i]));
-        rb_ary_push(receive, ULL2NUM(d->offload ? d->ffn_receive_ns[i] : 0));
+        rb_ary_push(receive, ULL2NUM(d->offload && d->metal_experts ? d->ffn_receive_ns[i] : 0));
     }
     return rb_ary_new_from_args(2, times, receive);
 }
@@ -1453,6 +1454,16 @@ static VALUE attach_cpu(VALUE klass, VALUE metal, VALUE cap, VALUE threads, VALU
 
 static VALUE metal_experts_cpu(VALUE self) { return INT2NUM(device(self)->metal_experts); }
 
+// Change the next forward's split without rebuilding the Metal pipelines.
+static VALUE set_metal_experts_cpu(VALUE self, VALUE count) {
+    int n = NUM2INT(count);
+    CPU *d = device(self);
+    if (!d->hybrid || n < 0 || n > 8)
+        rb_raise(rb_eArgError, "expected an active hybrid decoder and 0..8 Metal experts");
+    d->metal_experts = n;
+    return count;
+}
+
 static VALUE enable_metal_experts(VALUE self, VALUE count, VALUE source) {
     CPU *d = device(self);
     int n = NUM2INT(count);
@@ -1488,7 +1499,7 @@ static VALUE enable_metal_experts(VALUE self, VALUE count, VALUE source) {
     }
     if (kv)
         return Qfalse;
-    d->hybrid = citron_hybrid_open(rb_ivar_get(self, rb_intern("@metal")), source, layers, n);
+    d->hybrid = citron_hybrid_open(rb_ivar_get(self, rb_intern("@metal")), source, layers);
     if (!d->hybrid)
         return Qfalse;
     d->metal_experts = n;
@@ -1812,6 +1823,7 @@ void citron_init_cpu(VALUE citron) {
     rb_define_method(klass, "ffn_layer_ns", ffn_layer_ns_cpu, 0);
     rb_define_method(klass, "enable_metal_experts", enable_metal_experts, 2);
     rb_define_method(klass, "metal_experts", metal_experts_cpu, 0);
+    rb_define_method(klass, "metal_experts=", set_metal_experts_cpu, 1);
     rb_define_method(klass, "ffn_schedule=", schedule_cpu, 1);
     rb_define_method(klass, "trace_reset", trace_reset, 0);
     rb_define_method(klass, "trace_data", trace_data, 0);

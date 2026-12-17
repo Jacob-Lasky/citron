@@ -247,6 +247,8 @@ static void encode_hybrid(CitronHybrid *h, unsigned resume) {
         int l = probe ? 0 : (seq - 1) / rows;
         if (!probe && seq != resume && (seq - 1) % rows == 0 && h->layer[l].kv_offset)
             encode_attention(h, enc, l, h->quantize_input);
+        if (!h->count)
+            continue;
         acquire_input(h, enc, seq, 2048 + h->count);
         if (!probe) {
             const CitronExpertLayer *p = h->layer + l;
@@ -338,12 +340,13 @@ int citron_hybrid_attention(void *hybrid, unsigned layer, const CitronAttentionR
     return 1;
 }
 
-void citron_hybrid_begin(void *hybrid, int rows, int pos, int quantize) {
+void citron_hybrid_begin(void *hybrid, int rows, int pos, int quantize, int count) {
     @autoreleasepool {
         CitronHybrid *h = (__bridge CitronHybrid *)hybrid;
         h->rows = rows;
         h->pos = pos;
         h->quantize_input = quantize;
+        h->count = count;
         memset(h->mailbox.contents, 0, MAIL_INPUT * sizeof(float));
         encode_hybrid(h, 0);
     }
@@ -372,7 +375,7 @@ static id<MTLComputePipelineState> hybrid_pipeline(id<MTLLibrary> lib, NSMutable
     return ps;
 }
 
-void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *layers, int count) {
+void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *layers) {
     @autoreleasepool {
         CitronDevice *d = get_device(metal);
         if (d.pending || !d.device.hasUnifiedMemory)
@@ -409,9 +412,8 @@ void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *lay
                 return NULL;
         }
         // Exercise both directions and mailbox reuse before trusting this compiler/device.
-        h->count = 1;
         float x[2048], y[2048], id = 0;
-        citron_hybrid_begin((__bridge void *)h, 0, 0, 0);
+        citron_hybrid_begin((__bridge void *)h, 0, 0, 0, 1);
         int valid = 1;
         for (unsigned seq = 1; seq <= 3; seq++) {
             for (int i = 0; i < 2048; i++)
@@ -424,7 +426,6 @@ void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *lay
         }
         if (!citron_hybrid_end((__bridge void *)h) || !valid)
             return NULL;
-        h->count = count;
         return (void *)CFBridgingRetain(h);
     }
 }
