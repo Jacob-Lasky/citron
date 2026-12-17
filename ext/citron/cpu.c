@@ -530,7 +530,8 @@ static void branch_input(CPU *d, const Command *gate, int id, int nt, int tail) 
         (gate->op == OP_mv_iq1_s || gate->op == OP_mv_iq1_m || gate->op == OP_mv_iq2_xxs)) {
         int groups = (4096 - tail) / 4;
         int first = groups * id / nt * 4, last = id == nt ? 4096 : groups * (id + 1) / nt * 4;
-        routed_projection(d, gate, first, last, (const char *)(d->w + gate[1].p[0]));
+        if (first < last)
+            routed_projection(d, gate, first, last, (const char *)(d->w + gate[1].p[0]));
         return;
     }
     projection(d, gate, id, nt);
@@ -593,15 +594,15 @@ static int shared_gate_rows(const CPU *d, const Command *gate, int nt) {
 
 static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned layer) {
     int helpers = d->schedule == HELPERS;
-    int routed = helpers ? nt : nt - 1;
     int gpu = d->offload;
-    int tail = gpu ? 0 : shared_gate_rows(d, c + ROUTED_GATE, nt);
+    int routed = helpers || gpu ? nt : nt - 1;
+    int tail = gpu ? gpu * 512 : shared_gate_rows(d, c + ROUTED_GATE, nt);
     unsigned base = layer * (routed + 1 + helpers);
     if (id == routed) {
         branch_input(d, c + SHARED_GATE, 0, 1, 0);
         projection(d, c + SHARED_DOWN, 0, 1);
         projection(d, c + SHARED_COEFF, 0, 1);
-        if (gpu || d->schedule == STATIC)
+        if (d->schedule == STATIC)
             return;
         if (tail) {
             // Only this worker reads these rows in the down projection.
@@ -627,9 +628,14 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
             atomic_store_explicit(&d->routed, base + 1 + helpers, memory_order_release);
             if (gpu)
                 citron_hybrid_send(d->hybrid, layer + 1, d->a + c[ROUTED_GATE].p[1], d->a + c->p[1] + 8 - gpu);
-        } else
+        }
+        // Give each hybrid worker the same fraction of both kinds of
+        // weights. Shared rows can start before the routed IDs arrive.
+        if (gpu && !helpers)
+            branch_input(d, c + SHARED_GATE, id, nt, 0);
+        if (id)
             wait_routed(d, base + 1 + helpers);
-        branch_input(d, c + ROUTED_GATE, id, routed, gpu ? gpu * 512 : tail);
+        branch_input(d, c + ROUTED_GATE, id, routed, tail);
     }
     // Only the CPU-only, eight-worker helper schedule gives each routed
     // worker a whole expert from gate through down.
@@ -639,9 +645,14 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
         wait_routed(d, base + routed + 1 + helpers);
     }
     if (gpu) {
-        // The last slots belong to Metal. Keep the shared worker independent.
+        // The last routed slots belong to Metal.
         int groups = (8 - gpu) * 512;
         routed_projection(d, c + ROUTED_DOWN, 4 * (groups * id / routed), 4 * (groups * (id + 1) / routed), NULL);
+        if (!helpers) {
+            projection(d, c + SHARED_DOWN, id, nt);
+            if (id == nt - 1)
+                projection(d, c + SHARED_COEFF, 0, 1);
+        }
         if (id)
             return;
         uint64_t recv_start = d->measure ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
