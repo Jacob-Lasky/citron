@@ -1,5 +1,8 @@
-// Optional, compiled separately. MLX's fast Metal fences use the same
-// internal system scope. Both the payload and the flags need that scope.
+// Apple demonstrates MLX_METAL_FAST_SYNCH=1 for GPU-to-CPU synchronization
+// at WWDC26: https://developer.apple.com/videos/play/wwdc2026/233/
+// Follow MLX's fence kernels for the pragma and system scope (3). Both
+// the mailbox flags and the payload need system coherence.
+// https://github.com/ml-explore/mlx/blob/main/mlx/backend/metal/kernels/fence.metal
 #pragma METAL internals : enable
 #include <metal_stdlib>
 using namespace metal;
