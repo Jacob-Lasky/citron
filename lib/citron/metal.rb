@@ -141,6 +141,8 @@ module Citron
         submit(chunk,data,false)
         yield position-chunk.size,chunk.size if block_given?
       end
+    ensure
+      # A progress callback can cancel the stream with a chunk still in flight.
       @gpu.wait
     end
 
