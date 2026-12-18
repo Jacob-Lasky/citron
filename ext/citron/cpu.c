@@ -475,26 +475,22 @@ static void verify_projection(CPU *d, const Command *c, const Command *other, in
                 send_projection(d, c, rows, a, b);
             const Q4Panel *w = (const Q4Panel *)src;
             for (int r = first; r < last; r += 4) {
-                float32x4_t u0 = {0}, u1 = {0};
-                for (int k = 0; k < nb; k++, w++) {
-                    u0 = k_block(w, NULL, a + k, u0);
-                    u1 = k_block(w, NULL, b + k, u1);
-                }
-                vst1q_f32(y + r, u0);
-                vst1q_f32(v + r, u1);
+                float32x4_t sum[2] = {0};
+                for (int k = 0; k < nb; k++, w++)
+                    k_block(w, NULL, a + k, b + k, sum);
+                vst1q_f32(y + r, sum[0]);
+                vst1q_f32(v + r, sum[1]);
             }
             if (send && !citron_hybrid_receive_projection(d->hybrid, c->projection))
                 d->failed_at = c;
         } else {
             const Q5Panel *w = (const Q5Panel *)src;
             for (int r = first; r < last; r += 4) {
-                float32x4_t u0 = {0}, u1 = {0};
-                for (int k = 0; k < nb; k++, w++) {
-                    u0 = k_block(&w->low, w->high, a + k, u0);
-                    u1 = k_block(&w->low, w->high, b + k, u1);
-                }
-                vst1q_f32(y + r, u0);
-                vst1q_f32(v + r, u1);
+                float32x4_t sum[2] = {0};
+                for (int k = 0; k < nb; k++, w++)
+                    k_block(&w->low, w->high, a + k, b + k, sum);
+                vst1q_f32(y + r, sum[0]);
+                vst1q_f32(v + r, sum[1]);
             }
         }
     }
