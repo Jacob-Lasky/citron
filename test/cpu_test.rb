@@ -268,23 +268,28 @@ class CPUDeviceTest < Minitest::Test
       [Digest::SHA256.digest(ranges.first),history,target.tokens.dup]
     end
     proposal = nil
-    # Compare both verifier rows before acceptance or rollback can discard one.
+    # Capture draft and both verifier rows before acceptance or rollback.
     logits = target.instance_variable_get(:@graph).logits*4
-    verified = []
+    rows = []
     dev.define_singleton_method(:verify) do |position|
-      super(position).tap { verified << Digest::SHA256.digest(read(logits,2*MetalGraph::VOCAB*4)) }
+      super(position).tap { rows << Digest::SHA256.digest(read(logits,2*MetalGraph::VOCAB*4)) }
     end
     target.define_singleton_method(:propose) do |id,params|
       actual = super(id,params)
+      rows << Digest::SHA256.digest(dev.read(logits,MetalGraph::VOCAB*4))
       proposal ? {proposal.call(position)=>1.0} : actual
     end
     [:group,:sdot].each do |mode|
       dev.attention_mode = mode
       # Compare MTP against single-row decode with the same attention
-      # arithmetic. Both hybrid splits must also agree on every verifier logit.
+      # arithmetic. Keep Metal attention active at split zero to compare
+      # hybrid projections against NEON without changing attention rounding.
       hybrid_rows = {}
-      [0,4,8].each do |count|
-        break if count>0 && !dev.enable_metal_experts(count,MetalGraph.expert_source)
+      [nil,0,4,8].each do |count|
+        if count
+          break unless dev.enable_metal_experts(8,MetalGraph.expert_source)
+          dev.metal_experts = count
+        end
         target.rewind(prompt.size,initial)
         expected = [anchor]
         13.times { expected << target.step(expected.last).unpack1('L') }
@@ -296,17 +301,17 @@ class CPUDeviceTest < Minitest::Test
                      when :accept then ->(pos) { expected[pos-prompt.size+1] }
                      when :reject then ->(pos) { (expected[pos-prompt.size+1]+1)%MetalGraph::VOCAB }
                      end
-          verified.clear
+          rows.clear
           result = []
           target.decode(vocab,anchor,expected.size,sampling,Random.new(7),7) { |id| result << id }
           assert_equal expected,result
           assert_equal expected_state,fingerprint.call
           assert_equal following,target.step(result.last)
-          hybrid_rows[trial] = verified.dup if count==4
-          assert_equal hybrid_rows.fetch(trial),verified if count==8
-          assert_equal count,dev.metal_experts
+          hybrid_rows[trial] = rows.dup if count==0
+          assert_equal hybrid_rows.fetch(trial),rows if count && count>0
+          assert_equal count || 0,dev.metal_experts
         end
-        dev.enable_metal_experts(0,nil) if count>0
+        dev.enable_metal_experts(0,nil) if count
       end
     end
   ensure

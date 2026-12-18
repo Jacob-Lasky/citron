@@ -39,6 +39,7 @@ typedef struct {
     size_t stride;
     int split; // Start of a validated, independent pair of expert branches.
     unsigned char second, paired, save, independent;
+    unsigned projection; // Recurrent layer (1..40) or vocabulary head.
     int mix_q8; // Adjacent RMS and Q8 projection sharing the packed input.
 } Command;
 typedef struct {
@@ -366,6 +367,18 @@ static void routed_projection(CPU *d, const Command *c, int first, int last, con
     }
 }
 
+// Metal takes the last N/8 of the four-row panels. Worker zero publishes
+// the same Q8_K blocks it uses locally, including both rows for verification.
+static int cpu_projection_rows(const CPU *d, const Command *c) {
+    int rows = c->p[4];
+    return c->projection ? rows - rows / 8 * d->metal_experts : rows;
+}
+
+static void send_projection(CPU *d, const Command *c, int rows, const block_q8_K *a, const block_q8_K *b) {
+    _Static_assert(8 * sizeof(*a) == CITRON_Q8_WORDS * 4, "projection input size");
+    citron_hybrid_send_projection(d->hybrid, c->projection, c->p[0], rows, c->p[2], b ? c[1].p[2] : 0, a, b);
+}
+
 // Dense projections split four-row panels.
 static void projection(CPU *d, const Command *c, int id, int nt) {
     if (d->probe) {
@@ -378,7 +391,7 @@ static void projection(CPU *d, const Command *c, int id, int nt) {
         routed_projection(d, c, groups * id / nt * 4, groups * (id + 1) / nt * 4, NULL);
         return;
     }
-    int cols = p[3], rows = p[4], nb = cols / 256;
+    int cols = p[3], rows = cpu_projection_rows(d, c), nb = cols / 256;
     const char *w = (const char *)(d->w + p[0]);
     const float *x = d->a + p[1];
     float *y = d->a + p[2];
@@ -387,18 +400,23 @@ static void projection(CPU *d, const Command *c, int id, int nt) {
         block_q8_0 q[256];
         uint16_t bf[8192];
     } input;
+    int send = !id && rows != p[4];
     int first = (rows / 4 * id / nt) * 4, last = (rows / 4 * (id + 1) / nt) * 4;
     if (rows == 1)
         last = (id == 0);
     int n = last - first;
-    if (!n)
+    if (!n && !send)
         return;
     const void *src = w + first * c->stride;
     y += first;
     switch (c->op) {
     case OP_mv_q4_k:
         pack_k(x, input.k, nb);
+        if (send)
+            send_projection(d, c, rows, input.k, NULL);
         q4_matvec(n, nb, src, input.k, y);
+        if (send && !citron_hybrid_receive_projection(d->hybrid, c->projection))
+            d->failed_at = c;
         break;
     case OP_mv_q5_k:
         pack_k(x, input.k, nb);
@@ -429,12 +447,13 @@ static void projection(CPU *d, const Command *c, int id, int nt) {
 // Keep each row's accumulation order identical to ordinary decoding.
 static void verify_projection(CPU *d, const Command *c, int id, int nt) {
     const uint32_t *p = c->p;
-    int cols = p[3], rows = p[4], nb = cols / 256;
+    int cols = p[3], rows = cpu_projection_rows(d, c), nb = cols / 256;
+    int send = !id && rows != p[4];
     int first = rows / 4 * id / nt * 4, last = rows / 4 * (id + 1) / nt * 4;
     const char *src = (const char *)(d->w + p[0]) + first * c->stride;
     const float *x = d->a + p[1], *z = d->a + c[1].p[1];
     float *y = d->a + p[2], *v = d->a + c[1].p[2];
-    if (first == last)
+    if (first == last && !send)
         return;
     if (c->op == OP_mv_f32) {
         for (int r = first; r < last; r += 4, src += 4 * c->stride) {
@@ -452,6 +471,8 @@ static void verify_projection(CPU *d, const Command *c, int id, int nt) {
         pack_k(x, a, nb);
         pack_k(z, b, nb);
         if (c->op == OP_mv_q4_k) {
+            if (send)
+                send_projection(d, c, rows, a, b);
             const Q4Panel *w = (const Q4Panel *)src;
             for (int r = first; r < last; r += 4) {
                 float32x4_t u0 = {0}, u1 = {0};
@@ -462,6 +483,8 @@ static void verify_projection(CPU *d, const Command *c, int id, int nt) {
                 vst1q_f32(y + r, u0);
                 vst1q_f32(v + r, u1);
             }
+            if (send && !citron_hybrid_receive_projection(d->hybrid, c->projection))
+                d->failed_at = c;
         } else {
             const Q5Panel *w = (const Q5Panel *)src;
             for (int r = first; r < last; r += 4) {
@@ -1108,7 +1131,7 @@ static void execute(CPU *d, int id) {
             barrier(d, id, nt, &target);
         // Stop together at the failing operation's barrier, even if a
         // worker is still leaving the preceding barrier when it fails.
-        if (d->offload && (c->split || c->op == OP_qk) && d->failed_at == c)
+        if (d->hybrid && (c->split || c->op == OP_qk || c->projection) && d->failed_at == c)
             return;
         if (trace || profile) {
             uint64_t t3 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
@@ -1154,8 +1177,11 @@ static void *forward(void *arg) {
     // An active hybrid forward uses Metal attention even at zero routed experts.
     d->offload = d->hybrid && (d->active == d->cmd || verify) && !d->probe;
     d->failed_at = NULL;
-    if (d->offload)
-        citron_hybrid_begin(d->hybrid, 1 + verify, d->pos, d->attention == SDOT_QK, d->metal_experts);
+    // Verification pairs the final two commands. Drafts only share the head.
+    int head = d->metal_experts && !d->probe && d->active[d->end - 1 - verify].projection == CITRON_HEAD;
+    if (d->offload || head)
+        citron_hybrid_begin(d->hybrid, 1 + verify, d->pos, d->attention == SDOT_QK, d->metal_experts,
+                            !head ? CITRON_SKIP_HEAD : d->offload ? CITRON_WITH_HEAD : CITRON_HEAD_ONLY);
     for (int i = 0; i < 32; i++) {
         float freq = powf(1e7f, -i / 32.f);
         for (int row = 0; row <= verify; row++)
@@ -1183,8 +1209,10 @@ static void *forward(void *arg) {
     while (d->done < d->created)
         pthread_cond_wait(&d->finish, &d->lock);
     pthread_mutex_unlock(&d->lock);
-    if (d->offload && !citron_hybrid_end(d->hybrid))
+    if ((d->offload || head) && !citron_hybrid_end(d->hybrid))
         return "Metal command buffer failed";
+    if (d->failed_at && d->failed_at->projection)
+        return "Metal projection reply missing";
     if (d->failed_at)
         return d->failed_at->op == OP_qk ? "Metal attention reply missing" : "Metal expert reply missing";
     return NULL;
@@ -1375,10 +1403,18 @@ static void start_device(CPU *d, VALUE commands) {
     for (size_t i = 0; i < d->bytes; i += page)
         (void)((volatile const uint8_t *)d->w)[i];
     link_attention(d->cmd, d->total);
-    for (int i = 0; i + MERGE < d->prompt; i++) {
-        d->cmd[i].split = split_candidate(d->cmd + i);
-        d->split_layers += d->cmd[i].split;
+    // Mark the Q4_K projections before MTP copies the target program.
+    // Other weight types keep their original CPU kernels.
+    for (int i = 0; i < d->prompt; i++) {
+        Command *c = d->cmd + i;
+        if (c->op == OP_mv_q4_k && c->p[3] == 2048 && c->p[4] == CITRON_QKV_ROWS)
+            c->projection = d->split_layers + 1;
+        c->split = i + MERGE < d->prompt && split_candidate(c);
+        d->split_layers += c->split;
     }
+    Command *head = d->cmd + d->total - 1;
+    if (head->op == OP_mv_q4_k && head->p[3] == 2048 && head->p[4] == CITRON_VOCAB_ROWS)
+        head->projection = CITRON_HEAD;
     if (d->nt == 1 || !d->split_layers)
         d->schedule = SERIAL;
     for (int i = 1; i < d->nt; i++) {
@@ -1479,13 +1515,20 @@ static VALUE enable_metal_experts(VALUE self, VALUE count, VALUE source) {
     CitronExpertLayer layers[40];
     int l = 0;
     uint32_t kv = 0;
+    int qkv = 0;
     for (int i = 0; i < d->prompt; i++) {
-        if (d->cmd[i].op == OP_qk) {
-            if (kv || !d->cmd[i].p[2])
+        const Command *c = d->cmd + i;
+        if (c->projection) {
+            if (qkv || kv)
                 return Qfalse;
-            kv = d->cmd[i].p[2];
+            qkv = 1;
         }
-        if (!d->cmd[i].split)
+        if (c->op == OP_qk) {
+            if (kv || qkv || !c->p[2])
+                return Qfalse;
+            kv = c->p[2];
+        }
+        if (!c->split)
             continue;
         const Command *gate = d->cmd + i + ROUTED_GATE, *down = d->cmd + i + ROUTED_DOWN;
         if (gate[1].op != gate->op || (gate->op != OP_mv_iq1_s && gate->op != OP_mv_iq1_m && gate->op != OP_mv_iq2_xxs) ||
@@ -1494,10 +1537,10 @@ static VALUE enable_metal_experts(VALUE self, VALUE count, VALUE source) {
         layers[l++] = (CitronExpertLayer){
             gate->op == OP_mv_iq1_s ? "moe_gate_iq1_s" : gate->op == OP_mv_iq1_m ? "moe_gate_iq1_m" : "moe_gate_iq2_xxs",
             down->op == OP_mv_iq2_xxs ? "moe_down_iq2_xxs" : "moe_down_iq2_xs",
-            gate->p[0], gate[1].p[0], down->p[0], kv};
-        kv = 0;
+            gate->p[0], gate[1].p[0], down->p[0], kv, qkv};
+        kv = qkv = 0;
     }
-    if (kv)
+    if (kv || qkv)
         return Qfalse;
     d->hybrid = citron_hybrid_open(rb_ivar_get(self, rb_intern("@metal")), source, layers);
     if (!d->hybrid)
@@ -1545,6 +1588,7 @@ static VALUE enable_mtp(VALUE self, VALUE second, VALUE draft, VALUE prefix) {
             pack_matrix(d, c, RSTRING_PTR(scratch));
     }
     RB_GC_GUARD(scratch);
+    d->draft[total - 1].projection = d->cmd[d->total - 1].projection;
     link_attention(d->draft, total);
 
     // Interleave the two rows at command boundaries, keeping fused

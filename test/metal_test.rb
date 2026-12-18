@@ -355,18 +355,18 @@ class MetalGenerationTest < Minitest::Test
     assert receive.zip(times).all? { |wait,total| wait>0 && wait<=total }
     [-1,9].each { |n| assert_raises(ArgumentError) { dev.metal_experts = n } }
     assert hybrid == run.call([8,0,5])
-    # Stop three times on the same request, both at the first attention
-    # and at the expert following it. Only the missing work may be replayed.
+    # Stop three times on each kind of request. Only the missing work may be replayed.
     restart = source.sub('ready = request == seq;', <<~METAL)
       ready = request == seq;
-      if (ready && ((seq == 84 && flags[2]++ < 3) || (seq == 4 && flags[3]++ < 3)))
+      if (ready && ((seq == 84 && flags[2]++ < 3) || (seq == 4 && flags[3]++ < 3) ||
+                    (seq == 81 && flags[4]++ < 3) || (seq == 121 && flags[5]++ < 3)))
           ready = 0;
     METAL
     assert dev.enable_metal_experts(4,restart)
     _, warnings = capture_subprocess_io do
       assert hybrid == run.call([1,8,4]), 'restarting Metal changed logits'
     end
-    [84,4].each do |seq|
+    [81,84,4,121].each do |seq|
       assert_operator warnings.scan("timed out waiting for request #{seq}, restarting").size, :>=, 9
     end
     assert_equal 4,dev.metal_experts
@@ -375,11 +375,11 @@ class MetalGenerationTest < Minitest::Test
     refute dev.enable_metal_experts(4,source.sub('dst[i] = src[i];','dst[i] = 0;'))
     # Helpers sleeping on the next shared expert must also leave on error.
     dev.ffn_schedule = 'helpers' if threads>CPUDevice.performance_cores
-    [84,4,40].each do |seq|
+    {81=>'projection',84=>'attention',4=>'expert',40=>'expert',121=>'projection'}.each do |seq,kind|
       fault = source.sub('flags[32] = seq;', "if (seq != #{seq}) flags[32] = seq;")
       assert dev.enable_metal_experts(4,fault)
       error = assert_raises(RuntimeError) { run.call }
-      assert_equal seq==84 ? 'Metal attention reply missing' : 'Metal expert reply missing',error.message
+      assert_equal "Metal #{kind} reply missing",error.message
       assert_equal 4,dev.metal_experts
     end
     assert dev.enable_metal_experts(4,source)
