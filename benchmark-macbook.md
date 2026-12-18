@@ -4,49 +4,69 @@ These measurements use a MacBook Pro with an M4 Pro (8 performance cores, 16-cor
 
 ## CPU and Metal baselines
 
-All rows come from fresh CLI launches at commit `c8ae056`. The INT8 runs used `CITRON_CPU_QK=sdot` at that revision. The grouped FP32 CPU implementation has since been removed.
+These measurements use `5b77f48`, the default 768-token prefill batch and greedy sampling. The fixed hybrid runs use `--hybrid-experts 4` with `--hybrid-dense 3` for ordinary decode and `--hybrid-dense 2` with `--mtp`. Those settings came from earlier sweeps on this Mac. They skip calibration.
 
 ### Short prompts
 
-The 45-token prime-number prompt from [the CPU measurements](#cpu-generation-on-m4-pro) generated 128 greedy tokens. Decoding runs at these rates (tokens/s):
+Each fresh CLI launch generated 128 tokens from the 45-token prime-number prompt. Rates exclude the first generated token. All eight runs produced identical text and each MTP run accepted 59 of 67 proposals.
 
-| Generation | Decode | Decode with `--mtp` | MTP accepted |
-| --- | ---: | ---: | ---: |
-| CPU, INT8 attention | 74.98 | 86.67 | 59/67 |
-| CPU, FP32 attention | 74.13 | 83.34 | 59/67 |
-| Metal (`--decode gpu`) | 59.76 | 57.97 | 59/67 |
+| Decoder | Decode tok/s | With MTP tok/s |
+| --- | ---: | ---: |
+| Hybrid, fixed | 79.82 | 106.66 |
+| Hybrid, default at startup | 71.23 | 65.27 |
+| CPU | 71.03 | 90.36 |
+| GPU | 65.59 | 62.77 |
 
-Below 64 visible positions both CPU attention modes take the same path, so their text is identical here. A warm 45-token prefill takes about 280 ms including the first generated token, about 160 tokens/s, on either decoder. That is per-call overhead at this length, not throughput.
+The default hybrid decoder spent the whole response at zero GPU experts and zero dense rows on Metal. Metal still ran attention. The default runs included five Metal worker restarts without MTP and four with MTP.
+
+```sh
+echo 'Write a Python function that returns the first n primes. Explain why it works, then write three tests.' |
+  bin/citron --model "$model" --reasoning off --temperature 0 --presence-penalty 0 --seed 42 \
+    --max-output-tokens 128 --hybrid-experts 4 --hybrid-dense 2 --mtp
+```
 
 ### 65,024-token prompts
 
-The frozen English and Python prompts from [the reproduction instructions](benchmark.md#reproduce-the-iq3_xxs-results) in a 65,536-token window, 256 greedy tokens (tokens/s):
+Each run used one of the [frozen prompts](benchmark.md#reproduce-the-iq3_xxs-results) in a 65,536-token window and generated 256 tokens. Rates are in tokens/s.
 
-| Configuration | English prefill | English decode | Python prefill | Python decode |
+| Decoder | English | English with MTP | Python | Python with MTP |
 | --- | ---: | ---: | ---: | ---: |
-| CPU, INT8 attention | 613.4 | 62.72 | 613.0 | 63.21 |
-| CPU, FP32 attention | 612.7 | 60.36 | 613.0 | 60.52 |
-| CPU, INT8 attention, MTP | 602.2 | 56.98 | 602.0 | 64.69 |
-| CPU, FP32 attention, MTP | 601.1 | 55.42 | 601.8 | 64.19 |
-| Metal (`--decode gpu`) | 610.6 | 52.98 | 609.9 | 53.13 |
+| Hybrid, fixed | 79.01 | 83.77 | 81.35 | 100.82 |
+| Hybrid, after automatic tuning | 81.69 | 87.04 | 82.89 | 96.35 |
+| Hybrid, default at startup | 66.46 | 72.13 | 67.66 | 72.65 |
+| CPU | 69.90 | 70.18 | 69.43 | 75.06 |
+| GPU | 59.50 | 54.16 | 59.48 | 57.51 |
 
-INT8 attention quantizes the CPU's attention queries in 32-element blocks during generation. Prefill runs on Metal with unquantized queries in every configuration. At this length INT8 attention changes the generated text: the English answer's title gains "for Warehouse Cedar Operations", and the Python docstring says "Provides:" instead of "Features:". Both continuations stay coherent.
+Fresh CLI launches measured Metal prefill through the first generated token and the default decoder's first response. Each launch finished measuring the initial split and started testing one eighth on Metal. None completed calibration.
 
-With MTP, Metal also runs the drafter over the prompt, which costs about 2% of prefill. MTP accepted 105/150 (INT8) and 110/145 (FP32) English proposals and 118/137 and 116/138 Python proposals. Verifying two tokens doubles the long-context attention work, so MTP helps only when acceptance is high.
+| Metal prefill | English tok/s | Python tok/s | Peak footprint across both runs |
+| --- | ---: | ---: | ---: |
+| Without MTP | 610.10 | 610.46 | 9.57 GiB |
+| With MTP | 600.99 | 600.94 | 10.18 GiB |
 
-### Beyond 64K
+For the fixed, post-calibration, CPU and GPU rows, we reused one saved prefill checkpoint per prompt. For each run we restored the state, processed the last prompt token and timed the 255 tokens after the first emission. Rates pool 765 timed tokens over three runs. We excluded one warmup continuation for fixed hybrid, CPU and GPU, and all calibration continuations for automatic tuning. Timed runs include Metal worker restarts. We ran one benchmark at a time and repeated one English MTP search after detecting competing CPU load.
 
-`--context-size` accepts up to 262,144 tokens. Each additional 64K tokens of capacity costs about 0.75 GB for the KV cache and pooled indexer keys, allocated at startup. Joining the English and Python texts gave a 130,026-token prompt. In a 262,144-token window it prefilled at 594 tokens/s and decoded 128 greedy tokens at 45.17 tokens/s with CPU decode. macOS reported a peak memory footprint of 12.55 GB. Pool scoring and selection grow with the context, which accounts for most of the slower decoding.
+Each decoder produced byte-identical text with and without MTP. The three decoders produced different continuations and had different MTP acceptance rates. All hybrid runs matched the fresh CLI output.
 
-To reproduce, prepare the prompts as described in [benchmark.md](benchmark.md#reproduce-the-iq3_xxs-results), then run:
+| Decoder | English accepted | Python accepted |
+| --- | ---: | ---: |
+| Hybrid | 108/146 | 117/138 |
+| CPU | 105/150 | 118/137 |
+| GPU | 107/148 | 116/139 |
+
+To reproduce the fixed hybrid settings, prepare the files as described in [benchmark.md](benchmark.md#reproduce-the-iq3_xxs-results) and set `model` to the first UD-IQ1_S shard.
 
 ```sh
 bin/citron --raw-prompt --model "$model" --context-size 65536 --max-output-tokens 256 --seed 42 \
     --temperature 0 --top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 0 --repetition-penalty 1 \
-    < build/verifier/strata-code.prompt
+    --hybrid-experts 4 --hybrid-dense 2 --mtp < build/verifier/strata-code.prompt
 ```
 
-Use `--decode cpu` for the INT8 CPU rows above, adding `--mtp` as indicated. The FP32 CPU rows require the historical revision. Use `--decode gpu` for the Metal row and `strata-english.prompt` for English.
+For ordinary decode, remove `--mtp` and set `--hybrid-dense 3`. Omit both hybrid options for the default search, or replace them with `--decode cpu` or `--decode gpu`. Use `strata-english.prompt` for English.
+
+### Beyond 64K
+
+`--context-size` accepts up to 262,144 tokens. Each additional 64K tokens of capacity costs about 0.75 GB for the KV cache and pooled indexer keys, allocated at startup. Joining the English and Python texts with a newline before applying the chat template produced 130,026 tokens. With `--context-size 262144 --decode cpu` and MTP off, a fresh CLI launch prefilled at 597.21 tokens/s and decoded 128 greedy tokens at 64.73 tokens/s. Peak memory footprint was 11.68 GiB.
 
 ## Build and use
 
@@ -84,7 +104,24 @@ The verifier processes common routed experts together while preserving each row'
 
 Citron reports measurements and selections on stderr and stops timing after calibration. The shared expert, recurrent state update and recurrent output projection stay on the CPU. Use `--decode cpu` to move attention to the CPU as well.
 
-#### Python decode at 65,024 prompt tokens
+For the post-calibration rates [above](#65024-token-prompts), each prompt and MTP setting started with a new search. We replayed the same 256-token continuation until the search settled, then timed the next three replays. Both GPU shares are in eighths. The table counts the replay in which tuning finished as part of calibration.
+
+| Prompt | MTP | Expert target | Dense rows | Calibration replays |
+| --- | --- | ---: | ---: | ---: |
+| English | Off | 4.00 | 3 | 4 |
+| English | On | 4.10 | 2 | 7 |
+| Python | Off | 4.00 | 3 | 4 |
+| Python | On | 3.64 | 2 | 7 |
+
+Without MTP the searches picked the same settings as the fixed runs. The two sets of measurements differed by 2.68 tokens/s on English and 1.54 tokens/s on Python, illustrating the variation between runs.
+
+CPU generation uses FP32 queries below 64 visible positions and quantizes queries to INT8 for ARM dot products at longer lengths. In hybrid mode, Metal computes attention for both KV heads and rounds queries to the same INT8 grid. Full Metal generation (`--decode gpu`) always uses float32 queries. See the [speed and prediction comparison](#q8-query-key-scores-on-cpu).
+
+## Earlier measurements
+
+The sections below record earlier revisions of this port. Several predate Metal prefill with CPU decoding: there the CPU also processed the prompt, one token at a time, and `--cpu` selected it.
+
+### Earlier Python split search at 65,024 prompt tokens
 
 These measurements used the earlier search that started at four GPU experts. Two sweeps in opposite orders measured all nine hybrid splits, including zero with Metal attention. Each sweep included an independent search. Fixed and post-search runs timed the same 128 greedy tokens after the anchor. Searches retained their state across replays of up to 128 forwards from the same prefill checkpoint. All outputs matched the reference. Throughput in tokens/s pools elapsed time and token counts across the two runs.
 
@@ -100,12 +137,6 @@ These measurements used the earlier search that started at four GPU experts. Two
 | 8 | On | 4 | 94.03 | 4, 4 | 87.21 | 92.89 |
 
 The search took 288–352 tokens without MTP and 533–770 with MTP. Throughput varied even at a fixed split. With four workers and MTP off, both searches picked six because it ran faster than five during the search. Five won both fixed sweeps. The eight-worker session logged 33 Metal worker restarts.
-
-CPU generation uses FP32 queries below 64 visible positions and quantizes queries to INT8 for ARM dot products at longer lengths. In hybrid mode, Metal computes attention for both KV heads and rounds queries to the same INT8 grid. Full Metal generation (`--decode gpu`) always uses float32 queries. See the [speed and prediction comparison](#q8-query-key-scores-on-cpu).
-
-## Earlier measurements
-
-The sections below record earlier revisions of this port. Several predate Metal prefill with CPU decoding: there the CPU also processed the prompt, one token at a time, and `--cpu` selected it.
 
 ### Apple silicon Metal backend
 
@@ -353,7 +384,7 @@ The table uses the README's 65,024-token `strata-code.prompt` in a 65,536-token 
 | Metal, integer IQ1_S gate/up only | 59.84 | 57.97 | 116/139 |
 | Metal, integer routed IQ projections | 57.50 | 56.57 | 118/136 |
 
-Use the [Python command above](#beyond-64k) with `--hybrid-experts 4 --hybrid-dense 4` for hybrid decode or `--decode gpu` for Metal with integer IQ1_S gate/up. Add `--mtp` for the second column of rates. The all-float and all-integer routed GPU variants were experimental controls. All configurations returned all three codes. The two CPU configurations generated identical tokens. Each GPU configuration matched its own MTP output. Changing GPU arithmetic changed the text.
+In the [Python command above](#65024-token-prompts), use `--hybrid-experts 4 --hybrid-dense 4` for hybrid decode or replace both hybrid options with `--decode gpu` for Metal with integer IQ1_S gate/up. Omit `--mtp` for the first column of rates. The all-float and all-integer routed GPU variants were experimental controls. All configurations returned all three codes. The two CPU configurations generated identical tokens. Each GPU configuration matched its own MTP output. Changing GPU arithmetic changed the text.
 
 The Metal-only path uses the hybrid decoder's Q8_K activation packing, integer products and ordered block accumulation. Metal handles routing, the shared expert and the merge. Prefill retains its existing kernels, including one- and two-token tails. On a replay of the same 32 input tokens from the float continuation, the GPU timestamp medians below include the concurrent shared branch. Each operation ran in its own encoder for this measurement. Free generation used the usual single encoder per graph.
 
