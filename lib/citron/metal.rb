@@ -96,8 +96,8 @@ module Citron
       end
       raise ArgumentError, 'expected :auto or 0..8 GPU experts' unless gpu_experts.is_a?(Integer) && gpu_experts.between?(0,8)
       if gpu_experts>0
-        raise ArgumentError, '--gpu-experts requires CPU decoding' unless cpu_threads
-        raise ArgumentError, '--gpu-experts requires at least 2 CPU threads' if cpu_threads<2
+        raise ArgumentError, 'a fixed hybrid split requires CPU decoding' unless cpu_threads
+        raise ArgumentError, 'a fixed hybrid split requires at least 2 CPU threads' if cpu_threads<2
       end
       @mtp, @cpu = mtp, !!cpu_threads
       @sampling, @batch, @capacity = sampling, batch, capacity
@@ -113,7 +113,7 @@ module Citron
       if @cpu
         @cpu_device = CPUDevice.attach(@gpu,capacity,cpu_threads,@graph.cpu_commands(true),@graph.cpu_commands(false).size)
         if gpu_experts>0 && !@cpu_device.enable_metal_experts(gpu_experts,MetalGraph.expert_source)
-          raise 'Metal handoff unavailable for --gpu-experts' unless @split
+          raise 'Metal handoff unavailable for a fixed hybrid split' unless @split
           @split = nil
           warn 'Metal handoff unavailable, using CPU decode'
         end

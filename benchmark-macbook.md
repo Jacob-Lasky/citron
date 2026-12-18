@@ -14,7 +14,7 @@ The 45-token prime-number prompt from [the CPU measurements](#cpu-generation-on-
 | --- | ---: | ---: | ---: |
 | CPU, INT8 attention | 74.98 | 86.67 | 59/67 |
 | CPU, FP32 attention | 74.13 | 83.34 | 59/67 |
-| Metal (`--gpu-decode`) | 59.76 | 57.97 | 59/67 |
+| Metal (`--decode gpu`) | 59.76 | 57.97 | 59/67 |
 
 Below 64 visible positions both CPU attention modes take the same path, so their text is identical here. A warm 45-token prefill takes about 280 ms including the first generated token, about 160 tokens/s, on either decoder. That is per-call overhead at this length, not throughput.
 
@@ -28,7 +28,7 @@ The frozen English and Python prompts from [the reproduction instructions](bench
 | CPU, FP32 attention | 612.7 | 60.36 | 613.0 | 60.52 |
 | CPU, INT8 attention, MTP | 602.2 | 56.98 | 602.0 | 64.69 |
 | CPU, FP32 attention, MTP | 601.1 | 55.42 | 601.8 | 64.19 |
-| Metal (`--gpu-decode`) | 610.6 | 52.98 | 609.9 | 53.13 |
+| Metal (`--decode gpu`) | 610.6 | 52.98 | 609.9 | 53.13 |
 
 INT8 attention quantizes the CPU's attention queries in 32-element blocks during generation. Prefill runs on Metal with unquantized queries in every configuration. At this length INT8 attention changes the generated text: the English answer's title gains "for Warehouse Cedar Operations", and the Python docstring says "Provides:" instead of "Features:". Both continuations stay coherent.
 
@@ -46,7 +46,7 @@ bin/citron --raw-prompt --model "$model" --context-size 65536 --max-output-token
     < build/verifier/strata-code.prompt
 ```
 
-Use `--gpu-experts 0` for the INT8 CPU rows above, adding `--mtp` as indicated. The FP32 CPU rows require the historical revision. Use `--gpu-decode` for the Metal row and `strata-english.prompt` for English.
+Use `--decode cpu` for the INT8 CPU rows above, adding `--mtp` as indicated. The FP32 CPU rows require the historical revision. Use `--decode gpu` for the Metal row and `strata-english.prompt` for English.
 
 ## Build and use
 
@@ -60,7 +60,7 @@ echo 'Write a Ruby method that adds two numbers.' | bin/citron --model "$model" 
 ruby test/metal_test.rb "$model"
 ```
 
-On macOS the CLI and server default to `--gpu-experts auto`. The CPU uses one worker per performance core. Use `--cpu-threads N` to change the worker count or `--gpu-decode` for full Metal generation. CPU generation needs ARM dot product and BF16 support. Ordinary decoding skips the MTP weights and state. Add `--mtp` to try a single speculative token per step. This costs about 610 MiB extra at 65,536 tokens. For HTTP serving install the `webrick` gem, run `rake chat_ui` and start `bin/citron --model "$model" --listen`. The DFlash2, three-pass adapter and LangFix options in the [README](README.md) require Vulkan.
+On macOS the CLI and server default to `--decode auto`. The CPU uses one worker per performance core. Use `--cpu-threads N` to change the worker count or `--decode gpu` for full Metal generation. CPU generation needs ARM dot product and BF16 support. Ordinary decoding skips the MTP weights and state. Add `--mtp` to try a single speculative token per step. This costs about 610 MiB extra at 65,536 tokens. For HTTP serving install the `webrick` gem, run `rake chat_ui` and start `bin/citron --model "$model" --listen`. The DFlash2, three-pass adapter and LangFix options in the [README](README.md) require Vulkan.
 
 The server accepts concurrent clients and processes one generation at a time. Set `prompt_cache_key` or the `X-Conversation-ID` header to identify a conversation across requests. Without a key, Citron matches sessions by prompt prefix. `--cache-sessions` defaults to four, including the active session.
 
@@ -70,17 +70,17 @@ The active KV cache stays in shared memory. During prefill, Citron saves recurre
 
 Metal uses one shared allocation for packed weights. The 32 MiB n-gram cache and 4 MiB token cache fetch packed rows from SSD. Prompt processing overlaps these reads with the preceding GPU batch. The default prefill batch is 768 tokens. Attention processes 128 queries at a time to limit scratch space. With a 64K context and MTP off, `--prefill-batch 128` saves about 74 MiB and `--prefill-batch 1024` uses about 29 MiB more than the default. Large batches multiply half-precision tiles with float accumulation, so changing batch width can change the continuation. See the [Metal prefill measurements](#apple-silicon-metal-backend).
 
-All weights use the CPU decoder's layout, packed in memory at load without changing either file, and the Metal kernels read the same layout. The CPU kernels quantize activations, so greedy outputs can differ from `--gpu-decode`. See the [CPU measurements](#cpu-generation-on-m4-pro) and the [MTP comparison](#cpu-mtp-on-m4-pro).
+All weights use the CPU decoder's layout, packed in memory at load without changing either file, and the Metal kernels read the same layout. The CPU kernels quantize activations, so greedy outputs can differ from `--decode gpu`. See the [CPU measurements](#cpu-generation-on-m4-pro) and the [MTP comparison](#cpu-mtp-on-m4-pro).
 
 ### Automatic expert split
 
-With `--gpu-experts auto`, Metal runs attention and the CPU initially handles all eight routed experts per layer. Citron tries each split for 128 target forwards, skipping the first 32 to let the processors adjust to the load. It ranks splits by committed tokens divided by decode time over the remaining 96 forwards, excluding output callbacks. Each MTP verification counts as one forward and commits one or two tokens.
+With `--decode auto`, Metal runs attention and the CPU initially handles all eight routed experts per layer. Citron tries each split for 128 target forwards, skipping the first 32 to let the processors adjust to the load. It ranks splits by committed tokens divided by decode time over the remaining 96 forwards, excluding output callbacks. Each MTP verification counts as one forward and commits one or two tokens.
 
 Citron moves one more routed expert to Metal at each step until it has tried two splits beyond the fastest so far or reached eight. It reports each measurement and the winning split on stderr. The server carries the search across requests and sessions and keeps the winner for the lifetime of the model.
 
 Each split also assigns the same fraction of Q4_K recurrent QKV/gate and vocabulary projection rows to Metal. For example, at four GPU experts, Metal computes half the rows. This includes the MTP draft vocabulary projection. The verifier shares weight loads across its two rows. The shared expert, recurrent state update and recurrent output projection stay on the CPU.
 
-Auto keeps attention on Metal even at zero routed experts. Use `--gpu-experts 0` for CPU-only decode or `--gpu-experts N` with 1–8 for a fixed hybrid split.
+Auto keeps attention on Metal even at zero routed experts. Use `--decode cpu` for CPU-only decode or `--decode N` with 1–8 for a fixed hybrid split.
 
 #### Python decode at 65,024 prompt tokens
 
@@ -99,7 +99,7 @@ These measurements used the earlier search that started at four GPU experts. Two
 
 The search took 288–352 tokens without MTP and 533–770 with MTP. Throughput varied even at a fixed split. With four workers and MTP off, both searches picked six because it ran faster than five during the search. Five won both fixed sweeps. The eight-worker session logged 33 Metal worker restarts.
 
-CPU generation uses FP32 queries below 64 visible positions and quantizes queries to INT8 for ARM dot products at longer lengths. In hybrid mode, Metal computes attention for both KV heads and rounds queries to the same INT8 grid. Full Metal generation (`--gpu-decode`) always uses float32 queries. See the [speed and prediction comparison](#q8-query-key-scores-on-cpu).
+CPU generation uses FP32 queries below 64 visible positions and quantizes queries to INT8 for ARM dot products at longer lengths. In hybrid mode, Metal computes attention for both KV heads and rounds queries to the same INT8 grid. Full Metal generation (`--decode gpu`) always uses float32 queries. See the [speed and prediction comparison](#q8-query-key-scores-on-cpu).
 
 ## Earlier measurements
 
@@ -351,7 +351,7 @@ The table uses the README's 65,024-token `strata-code.prompt` in a 65,536-token 
 | Metal, integer IQ1_S gate/up only | 59.84 | 57.97 | 116/139 |
 | Metal, integer routed IQ projections | 57.50 | 56.57 | 118/136 |
 
-Use the [Python command above](#beyond-64k) with `--gpu-experts 4` for hybrid decode or `--gpu-decode` for Metal with integer IQ1_S gate/up. Add `--mtp` for the second column of rates. The all-float and all-integer routed GPU variants were experimental controls. All configurations returned all three codes. The two CPU configurations generated identical tokens. Each GPU configuration matched its own MTP output. Changing GPU arithmetic changed the text.
+Use the [Python command above](#beyond-64k) with `--decode 4` for hybrid decode or `--decode gpu` for Metal with integer IQ1_S gate/up. Add `--mtp` for the second column of rates. The all-float and all-integer routed GPU variants were experimental controls. All configurations returned all three codes. The two CPU configurations generated identical tokens. Each GPU configuration matched its own MTP output. Changing GPU arithmetic changed the text.
 
 The Metal-only path uses the hybrid decoder's Q8_K activation packing, integer products and ordered block accumulation. Metal handles routing, the shared expert and the merge. Prefill retains its existing kernels, including one- and two-token tails. On a replay of the same 32 input tokens from the float continuation, the GPU timestamp medians below include the concurrent shared branch. Each operation ran in its own encoder for this measurement. Free generation used the usual single encoder per graph.
 
@@ -452,7 +452,7 @@ The current diagnostic compares SDOT against the head-pair FP32 reference. Run `
 
 #### Parallel pool selection and value prefetch
 
-With `--gpu-experts 4`, eight CPU workers and MTP off, the following comparison used the 65,024-token Python prompt and a shorter version containing its first 4,015 and last 81 tokens. Each pair started from the same prefill checkpoint. A diagnostic build alternated the kernels from `60e8d9c` and the updated kernels, reversing the order in successive pairs. All six pairs at each length produced identical 256-token continuations and bit-identical final vocabulary logits.
+With `--decode 4`, eight CPU workers and MTP off, the following comparison used the 65,024-token Python prompt and a shorter version containing its first 4,015 and last 81 tokens. Each pair started from the same prefill checkpoint. A diagnostic build alternated the kernels from `60e8d9c` and the updated kernels, reversing the order in successive pairs. All six pairs at each length produced identical 256-token continuations and bit-identical final vocabulary logits.
 
 Each cell shows the old and new means in ms/token over the 255 steps after the first token. The rate uses total elapsed time with tracing enabled.
 
