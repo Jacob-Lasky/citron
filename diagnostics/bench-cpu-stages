@@ -93,7 +93,7 @@ begin
   target = MetalTarget.new(GGUF.new(path),65536,MetalGraph::DEFAULT_BATCH,sampling,cpu_threads:threads)
   device = target.instance_variable_get(:@device)
   graph = target.instance_variable_get(:@graph)
-  ops = graph.commands(0,1,true)
+  ops = graph.cpu_commands(true)
   target.prefill(ids[0...-1])
   first = target.step(ids.last).unpack1('L')
   state = target.snapshot

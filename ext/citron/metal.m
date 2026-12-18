@@ -174,7 +174,7 @@ void citron_metal_memory(VALUE self, void **weights, size_t *weight_bytes, void 
     id<MTLComputePipelineState> quantize, qk, softmax, attend, reduce;
     id<MTLComputePipelineState> gate[40], down[40];
     CitronExpertLayer layer[40];
-    int count, rows, pos, quantize_input, head;
+    int count, rows, pos, head;
 }
 @end
 @implementation CitronHybrid
@@ -210,7 +210,7 @@ static void signal_output(CitronHybrid *h, id<MTLComputeCommandEncoder> enc, uin
     [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
 }
 
-static void encode_attention(CitronHybrid *h, id<MTLComputeCommandEncoder> enc, int l, int quantize) {
+static void encode_attention(CitronHybrid *h, id<MTLComputeCommandEncoder> enc, int l) {
     int rows = h->rows;
     acquire_input(h, enc, LAYER_SEQ + l, rows * ROW_WORDS);
     uint32_t batch[] = {h->pos, rows, PARTS};
@@ -219,10 +219,8 @@ static void encode_attention(CitronHybrid *h, id<MTLComputeCommandEncoder> enc, 
     [enc setBuffer:h->scratch offset:SCORES * 4 atIndex:2];
     [enc setBuffer:h->scratch offset:PARTIAL * 4 atIndex:3];
     [enc setBytes:batch length:sizeof(batch) atIndex:4];
-    if (quantize) {
-        [enc setComputePipelineState:h->quantize];
-        [enc dispatchThreads:MTLSizeMake(4096, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    }
+    [enc setComputePipelineState:h->quantize];
+    [enc dispatchThreads:MTLSizeMake(4096, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [enc setComputePipelineState:h->qk];
     [enc dispatchThreads:MTLSizeMake(2 * 257 * 32, rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [enc setComputePipelineState:h->softmax];
@@ -264,7 +262,7 @@ static void encode_hybrid(CitronHybrid *h, unsigned resume) {
         int l = probe ? 0 : (seq - 1) / rows;
         if (!probe && seq != resume && (seq - 1) % rows == 0) {
             if (h->layer[l].kv_offset)
-                encode_attention(h, enc, l, h->quantize_input);
+                encode_attention(h, enc, l);
             else if (h->count && h->layer[l].qkv)
                 encode_projection(h, enc, LAYER_SEQ + l, CITRON_QKV_ROWS);
         }
@@ -379,12 +377,11 @@ int citron_hybrid_attention(void *hybrid, unsigned layer, const CitronAttentionR
     return 1;
 }
 
-void citron_hybrid_begin(void *hybrid, int rows, int pos, int quantize, int count, enum CitronHeadMode head) {
+void citron_hybrid_begin(void *hybrid, int rows, int pos, int count, enum CitronHeadMode head) {
     @autoreleasepool {
         CitronHybrid *h = (__bridge CitronHybrid *)hybrid;
         h->rows = rows;
         h->pos = pos;
-        h->quantize_input = quantize;
         h->count = count;
         h->head = head != CITRON_SKIP_HEAD;
         memset(h->mailbox.contents, 0, MAIL_INPUT * sizeof(float));
@@ -457,7 +454,7 @@ void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *lay
         }
         // Exercise both directions and mailbox reuse before trusting this compiler/device.
         float x[2048], y[2048], id = 0;
-        citron_hybrid_begin((__bridge void *)h, 0, 0, 0, 1, CITRON_SKIP_HEAD);
+        citron_hybrid_begin((__bridge void *)h, 0, 0, 1, CITRON_SKIP_HEAD);
         int valid = 1;
         for (unsigned seq = 1; seq <= 3; seq++) {
             for (int i = 0; i < 2048; i++)

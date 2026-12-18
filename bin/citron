@@ -89,9 +89,6 @@ parser = OptionParser.new do |opts|
       raise OptionParser::InvalidArgument, 'expected auto or 0..8 GPU experts' unless /\A(auto|[0-8])\z/.match?(n)
       request_defaults[:gpu_experts] = n=='auto' ? :auto : n.to_i
     end
-    opts.on('--cpu-attention MODE', %w[int8 fp32], 'CPU decoding attention queries: int8 (default) or fp32') do |v|
-      request_defaults[:cpu_attention] = v.to_sym
-    end
   end
 
   opts.separator ''

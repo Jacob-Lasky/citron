@@ -82,13 +82,9 @@ module Citron
 
     # Metal always prefills. With cpu_threads the CPU decodes, attached to the
     # Metal device's weights and arena: the handoff copies nothing.
-    # CPU and hybrid decode use INT8 queries by default. FP32 skips
-    # query quantization on both processors.
-    CPU_ATTENTION = {int8: :sdot, fp32: :group}.freeze
-    def initialize(model,capacity,batch,sampling,mtp:false,cpu_threads:nil,cpu_attention: :int8,gpu_experts:0)
+    def initialize(model,capacity,batch,sampling,mtp:false,cpu_threads:nil,gpu_experts:0)
       if cpu_threads
         raise ArgumentError, 'CPU decoding requires ARM dot product and BF16' unless defined?(CPUDevice)
-        qk = CPU_ATTENTION.fetch(cpu_attention.to_sym) { raise ArgumentError, 'expected int8 or fp32 CPU attention' }
         cpu_threads = CPUDevice.performance_cores if cpu_threads == :auto
         raise ArgumentError, 'expected 1..64 CPU threads' unless cpu_threads.between?(1,64)
       end
@@ -116,7 +112,6 @@ module Citron
       @gpu.pack(@graph.packed_matrices)
       if @cpu
         @cpu_device = CPUDevice.attach(@gpu,capacity,cpu_threads,@graph.cpu_commands(true),@graph.cpu_commands(false).size)
-        @cpu_device.attention_mode = qk
         if gpu_experts>0 && !@cpu_device.enable_metal_experts(gpu_experts,MetalGraph.expert_source)
           raise 'Metal handoff unavailable for --gpu-experts' unless @split
           @split = nil
@@ -130,9 +125,9 @@ module Citron
       backend = @cpu ? "Metal prefill, CPU decode (#{cpu_threads} threads)" : "Metal"
       if @split || (@cpu && @cpu_device.metal_experts>0)
         count = @split ? "auto (starting at #{@split.count})" : @cpu_device.metal_experts
-        backend += ", Metal attention (#{cpu_attention} queries), #{count} Metal experts (Q8_K activations)"
+        backend += ", Metal attention (int8 queries), #{count} Metal experts (Q8_K activations)"
       elsif @cpu
-        backend += ", #{cpu_attention} attention"
+        backend += ", int8 attention"
       end
       warn '%s %.3f GiB packed weights, %.1f MiB arena, 36 MiB row caches' %
         [backend,@graph.weight_bytes/1024.0**3,@graph.arena_bytes/1024.0**2]
