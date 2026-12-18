@@ -292,6 +292,25 @@ class MetalGenerationTest < Minitest::Test
     gpu&.close
   end
 
+  def test_auto_falls_back_on_failed_metal_handoff
+    path = ENV['CITRON_METAL_MODEL']
+    skip unless path && defined?(MetalDevice) && defined?(CPUDevice)
+    require_relative '../lib/citron/metal'
+    original = MetalGraph.method(:expert_source)
+    corrupt = original.call.sub('dst[i] = src[i];','dst[i] = 0;')
+    MetalGraph.define_singleton_method(:expert_source) { corrupt }
+    target = nil
+    _, warnings = capture_io do
+      target = MetalTarget.new(GGUF.new(path),128,16,Sampling.new(temperature:0),cpu_threads:2,gpu_experts: :auto)
+    end
+    assert_includes warnings,'Metal handoff unavailable'
+    assert_equal 0,target.instance_variable_get(:@device).metal_experts
+    refute_empty target.step(1)
+  ensure
+    MetalGraph.define_singleton_method(:expert_source,original) if original
+    target&.close
+  end
+
   def test_metal_expert_handoff
     path = ENV['CITRON_METAL_MODEL']
     skip unless path && defined?(MetalDevice) && defined?(CPUDevice)
@@ -353,6 +372,20 @@ class MetalGenerationTest < Minitest::Test
       dev.metal_experts = count
       assert both == verify.call, "verifier logits changed with #{count} Metal experts"
     end
+    # Exercise both extremes and fractional targets with different overlap counts.
+    [0,2,8].each do |dense|
+      ((0..16).map { |n| n/2.0 } + [0.1,1.25,3.7,7.9]).each do |n|
+        dev.configure_split(n,dense,true)
+        assert_equal n,dev.metal_experts
+        assert both == verify.call, "verifier logits changed with #{n}/8 experts and #{dense}/8 dense"
+        assert dev.split_times.all?(&:positive?)
+      end
+    end
+    [-0.5,Float::NAN,Float::INFINITY,8.5].each { |n| assert_raises(ArgumentError) { dev.configure_split(n,0,false) } }
+    [-1,1.5,9].each { |n| assert_raises(ArgumentError) { dev.configure_split(0,n,false) } }
+    dev.configure_split(3.5,2,false)
+    assert both == verify.call
+    assert hybrid == run.call
     # Stop three times on each kind of request. Only the missing work may be replayed.
     restart = source.sub('ready = request == seq;', <<~METAL)
       ready = request == seq;

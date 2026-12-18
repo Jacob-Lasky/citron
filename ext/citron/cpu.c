@@ -91,6 +91,8 @@ struct CPU {
     void *hybrid;
     double metal_experts;
     int metal_dense, verifier_slots, gpu_count, offload;
+    int tuning;
+    uint64_t dense_ns;
     ExpertPlacement placement[9];
     const ExpertPlacement *current;
     int expert_slot[2][8]; // Routing rank to execution slot during hybrid verification.
@@ -1015,7 +1017,12 @@ static void execute(CPU *d, int id) {
     // Charge late worker wakeup to dispatch instead of the first kernel.
     if (d->trace && d->active == d->cmd && d->end == d->total)
         barrier(d, id, nt, &target);
-    int measure = d->measure && !id && !d->trace;
+    int tuning = d->tuning && !id && !d->trace;
+    int measure = (d->measure || tuning) && !id && !d->trace;
+    // An MTP round starts with the draft head. Include that projection
+    // in the same measurement as the following two-row verification.
+    if (tuning && d->active != d->verify)
+        d->dense_ns = 0;
     unsigned measured = 0;
     if (measure)
         d->ffn_ns = 0;
@@ -1036,6 +1043,7 @@ static void execute(CPU *d, int id) {
             step += MERGE - 1;
             continue;
         }
+        uint64_t projection_start = tuning && c->projection ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
         if (measure && c->op == OP_route)
             begin = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         if (measure && begin && c->op == OP_experts) {
@@ -1285,6 +1293,8 @@ static void execute(CPU *d, int id) {
         uint64_t t2 = (trace || profile) ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
         if (nt > 1)
             barrier(d, id, nt, &target);
+        if (projection_start)
+            d->dense_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - projection_start;
         // Stop together at the failing operation's barrier, even if a
         // worker is still leaving the preceding barrier when it fails.
         if (d->hybrid && (c->split || c->op == OP_qk || c->projection) && d->failed_at == c)
@@ -1660,9 +1670,11 @@ static ExpertPlacement nearest_placement(double share, int pairs) {
 
 // Metal encodes all layers before routing. Reserve enough slots for the
 // largest assignment and skip unused leading slots when publishing IDs.
-static void set_split(CPU *d, double experts, int dense) {
+static void set_split(CPU *d, double experts, int dense, int tuning) {
     d->metal_experts = experts;
     d->metal_dense = dense;
+    d->tuning = tuning;
+    d->dense_ns = 0;
     d->verifier_slots = 0;
     for (int i = 0; i <= 8; i++) {
         d->placement[i] = nearest_placement(experts, i);
@@ -1679,8 +1691,22 @@ static VALUE set_metal_experts_cpu(VALUE self, VALUE count) {
     CPU *d = device(self);
     if (!d->hybrid || n < 0 || n > 8)
         rb_raise(rb_eArgError, "expected an active hybrid decoder and 0..8 Metal experts");
-    set_split(d, n, n);
+    set_split(d, n, n, 0);
     return count;
+}
+
+static VALUE configure_split(VALUE self, VALUE experts, VALUE dense, VALUE tuning) {
+    CPU *d = device(self);
+    double n = NUM2DBL(experts);
+    int panels = NUM2INT(dense);
+    check(d->hybrid && n >= 0 && n <= 8 && panels >= 0 && panels <= 8 && panels == NUM2DBL(dense));
+    set_split(d, n, panels, RTEST(tuning));
+    return Qnil;
+}
+
+static VALUE split_times(VALUE self) {
+    CPU *d = device(self);
+    return rb_ary_new_from_args(2, ULL2NUM(d->ffn_ns), ULL2NUM(d->dense_ns));
 }
 
 static VALUE enable_metal_experts(VALUE self, VALUE count, VALUE source) {
@@ -1690,7 +1716,7 @@ static VALUE enable_metal_experts(VALUE self, VALUE count, VALUE source) {
         rb_raise(rb_eArgError, "expected 0..8 Metal experts");
     citron_hybrid_close(d->hybrid);
     d->hybrid = NULL;
-    set_split(d, 0, 0);
+    set_split(d, 0, 0, 0);
     if (!n)
         return Qtrue;
     if (!d->shared_memory || d->nt < 2 || d->split_layers != 40)
@@ -1728,7 +1754,7 @@ static VALUE enable_metal_experts(VALUE self, VALUE count, VALUE source) {
     d->hybrid = citron_hybrid_open(rb_ivar_get(self, rb_intern("@metal")), source, layers);
     if (!d->hybrid)
         return Qfalse;
-    set_split(d, n, n);
+    set_split(d, n, n, 0);
     return Qtrue;
 }
 
@@ -2049,6 +2075,8 @@ void citron_init_cpu(VALUE citron) {
     rb_define_method(klass, "ffn_ns", ffn_ns_cpu, 0);
     rb_define_method(klass, "ffn_layer_ns", ffn_layer_ns_cpu, 0);
     rb_define_method(klass, "enable_metal_experts", enable_metal_experts, 2);
+    rb_define_method(klass, "configure_split", configure_split, 3);
+    rb_define_method(klass, "split_times", split_times, 0);
     rb_define_method(klass, "metal_experts", metal_experts_cpu, 0);
     rb_define_method(klass, "metal_experts=", set_metal_experts_cpu, 1);
     rb_define_method(klass, "ffn_schedule=", schedule_cpu, 1);

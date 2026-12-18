@@ -36,20 +36,91 @@ module Citron
   end
 
   class MetalTarget
+    # Sweep both GPU shares together, but minimize their times separately.
+    # Keep the search across requests and stop timing once both have settled.
+    class ExpertSplit
+      attr_reader :count, :dense, :settled
+
+      def initialize(mtp:false,experts: :auto,dense: :auto)
+        @mtp = mtp
+        @experts = [] if experts==:auto
+        @projections = [] if dense==:auto
+        @count = @experts ? 0 : experts
+        @dense = @projections ? 0 : dense
+        @forwards = @expert_ns = @dense_ns = 0
+        @settled = !@experts && !@projections
+      end
+
+      # Return true only when the device needs a new configuration.
+      def observe(expert_ns,dense_ns)
+        if @forwards>=32
+          @expert_ns += expert_ns
+          @dense_ns += dense_ns
+        end
+        @forwards += 1
+        return false if @forwards<128
+
+        @experts << @expert_ns if @experts
+        @projections << @dense_ns if @projections
+        warn 'Checking GPU split %g/8 experts, %d/8 dense, %.3f and %.3f ms per forward' %
+          [@count,@dense,@expert_ns/96e6,@dense_ns/96e6]
+        @forwards = @expert_ns = @dense_ns = 0
+        expert = @experts.index(@experts.min) if @experts
+        dense = @projections.index(@projections.min) if @projections
+        step = (@experts || @projections).size
+        if step<9 && step <= [expert,dense].compact.max+2
+          @count = step if @experts
+          @dense = step if @projections
+        else
+          @count = @mtp ? verifier_split(expert) : expert if @experts
+          @dense = dense if @projections
+          @settled = true
+          warn 'Settled on GPU split %g/8 experts, %d/8 dense' % [@count,@dense]
+        end
+        true
+      end
+
+      private
+
+      # Fit the minimum and its immediate neighbors. Each layer rounds
+      # the target to an available combination of paired and single jobs.
+      def verifier_split(i)
+        return i if i.zero? || i==@experts.size-1
+        left = @experts[i-1]-@experts[i]
+        right = @experts[i+1]-@experts[i]
+        return i if left+right==0
+        i + 0.5*(left-right).fdiv(left+right)
+      end
+    end
+
     attr_reader :tokens, :state_bytes
     attr_writer :sampling
     def position = @tokens.size
 
     # Metal always prefills. With cpu_threads the CPU decodes, attached to the
     # Metal device's weights and arena: the handoff copies nothing.
-    def initialize(model,capacity,batch,sampling,mtp:false,cpu_threads:nil,gpu_experts:0)
-      raise ArgumentError, 'expected 0..8 GPU experts' unless gpu_experts.is_a?(Integer) && gpu_experts.between?(0,8)
-      raise ArgumentError, '--gpu-experts requires CPU decoding' if gpu_experts>0 && !cpu_threads
+    def initialize(model,capacity,batch,sampling,mtp:false,cpu_threads:nil,gpu_experts:0,gpu_dense:nil)
       if cpu_threads
         raise ArgumentError, 'CPU decoding requires ARM dot product and BF16' unless defined?(CPUDevice)
         cpu_threads = CPUDevice.performance_cores if cpu_threads == :auto
         raise ArgumentError, 'expected 1..64 CPU threads' unless cpu_threads.between?(1,64)
-        raise ArgumentError, '--gpu-experts requires at least 2 CPU threads' if gpu_experts>0 && cpu_threads<2
+      end
+      # An explicit dense share keeps hybrid attention enabled even when
+      # both shares are zero. The CPU backend passes only gpu_experts:0.
+      if gpu_dense || gpu_experts!=0
+        gpu_dense ||= gpu_experts
+        automatic = gpu_experts==:auto && gpu_dense==:auto
+        unless gpu_experts==:auto || (gpu_experts.is_a?(Numeric) && gpu_experts.between?(0,8))
+          raise ArgumentError, 'expected :auto or 0..8 GPU experts'
+        end
+        unless gpu_dense==:auto || (gpu_dense.is_a?(Integer) && gpu_dense.between?(0,8))
+          raise ArgumentError, 'expected :auto or 0..8 eighths of dense rows'
+        end
+        if cpu_threads && cpu_threads>=2
+          split = ExpertSplit.new(mtp:mtp,experts:gpu_experts,dense:gpu_dense)
+        elsif !automatic
+          raise ArgumentError, 'a fixed hybrid split requires at least 2 CPU workers'
+        end
       end
       @mtp, @cpu = mtp, !!cpu_threads
       @sampling, @batch, @capacity = sampling, batch, capacity
@@ -64,16 +135,23 @@ module Citron
       @gpu.pack(@graph.packed_matrices)
       if @cpu
         @cpu_device = CPUDevice.attach(@gpu,capacity,cpu_threads,@graph.cpu_commands(true),@graph.cpu_commands(false).size)
-        if gpu_experts>0 && !@cpu_device.enable_metal_experts(gpu_experts,MetalGraph.expert_source)
-          raise 'Metal handoff unavailable for --gpu-experts'
+        if split
+          if @cpu_device.enable_metal_experts(8,MetalGraph.expert_source)
+            @split = split unless split.settled
+            @cpu_device.configure_split(split.count,split.dense,!split.settled)
+          else
+            raise 'Metal handoff unavailable for a fixed hybrid split' unless automatic
+            split = nil
+            warn 'Metal handoff unavailable, using CPU decode'
+          end
         end
         @graph.cpu_mtp(@cpu_device) if mtp
       end
       # Single-token steps, drafts and verification run here.
       @device = @cpu_device || @gpu
       backend = @cpu ? "Metal prefill, CPU decode (#{cpu_threads} threads)" : "Metal"
-      if @cpu && @cpu_device.metal_experts>0
-        backend += ", Metal attention (int8 queries), #{@cpu_device.metal_experts} Metal experts (Q8_K activations)"
+      if split
+        backend += ", Metal attention (int8 queries), GPU experts #{gpu_experts}, dense #{gpu_dense} (eighths)"
       elsif @cpu
         backend += ", int8 attention"
       end
@@ -160,6 +238,7 @@ module Citron
         sampling = sampling.after_token(anchor)
         if !@mtp || position+2>@capacity || emitted+1==limit
           anchor = sampling.sample(step(anchor),rng)
+          tune_experts if @split && !@mtp
           next
         end
 
@@ -169,6 +248,7 @@ module Citron
         history = @embedding.checkpoint
         submit(ids,@embedding.tokens(ids),true,verify:true)
         @device.wait
+        tune_experts if @split
         rows = [candidates(0,@tokens.last(Sampling::HISTORY+1)[0...-1]), candidates(1,@tokens)]
         good,following,sampling = DFlash2.accept([[proposal,q]],rows,sampling,rng)
         rounds += 1
@@ -193,6 +273,12 @@ module Citron
     end
 
     private
+
+    def tune_experts
+      return unless @split.observe(*@device.split_times)
+      @device.configure_split(@split.count,@split.dense,!@split.settled)
+      @split = nil if @split.settled
+    end
 
     def propose(anchor,sampling)
       @device.write(@graph.input*4,@embedding.main(anchor))
