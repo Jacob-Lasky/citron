@@ -107,7 +107,9 @@ MoltenVK uses 16-token prefill batches. Wider batches require RDNA3 cooperative 
 
 ### Automatic expert split
 
-With `--decode hybrid`, Metal always runs attention. The CLI and server default to `--hybrid-experts auto --hybrid-dense auto`. Either option can be fixed independently. For example, `--hybrid-dense 2` holds the Metal share of dense projection rows at 25% while the decoder searches for the best expert split.
+With `--decode hybrid`, Metal always runs attention. The CLI and server default to `--hybrid-experts auto --hybrid-dense auto`. Either option can be fixed independently.
+
+On our M4 Pro, the best fixed settings were `--hybrid-experts 4 --hybrid-dense 3` without MTP and `--hybrid-experts 4 --hybrid-dense 2 --mtp` with MTP.
 
 Each automatic share starts at zero and increases by one eighth at a time. Citron tries each setting for 128 target forwards, skipping the first 32 to let the processors adjust to the load. Over the remaining 96 forwards it times the expert phase and the Q4_K recurrent QKV/gate and vocabulary projections separately, including the wait for both processors. It scans two settings past each automatic share's best time or until it reaches eight. The server carries the search across requests and keeps the selections for the lifetime of the model.
 

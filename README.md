@@ -1,6 +1,6 @@
 # Citron for MacBook Pro
 
-Citron runs [Qwen4-35B-A3B-UD-IQ1_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) on a 24 GB M4 Pro using about 10 GiB of memory. With optimal settings and MTP, it decoded **106.66 tokens/s** on a 45-token prompt and **100.82 tokens/s** on a 65,024-token Python prompt.
+Citron runs [Qwen4-35B-A3B-UD-IQ1_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) on a 24 GB M4 Pro using about 10 GiB of memory. With [optimal settings and MTP](benchmark-macbook.md#automatic-expert-split), it decoded **106.66 tokens/s** on a 45-token prompt and **100.82 tokens/s** on a 65,024-token Python prompt.
 
 Throughput in tokens/s with 65,024-token prompts in the default 64K window.
 
@@ -12,7 +12,7 @@ Throughput in tokens/s with 65,024-token prompts in the default 64K window.
 [Build and use](benchmark-macbook.md#build-and-use) · [Benchmarks](benchmark-macbook.md#65024-token-prompts) · [Hybrid tuning](benchmark-macbook.md#automatic-expert-split)
 
 - Metal handles prefill.
-- Hybrid decode auto-tunes the CPU/GPU split by default. On our M4 Pro, the best fixed settings were `--hybrid-experts 4` and `--hybrid-dense 3` (`--hybrid-dense 2` with MTP).
+- Hybrid decode auto-tunes the CPU/GPU split by default.
 - Enable multi-token prediction with `--mtp`.
 - Contexts up to 256K cost about 0.7 GiB per additional 64K tokens.
 - The server caches four sessions by default and stores inactive sessions on disk.
