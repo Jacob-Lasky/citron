@@ -98,7 +98,7 @@ parser = OptionParser.new do |opts|
   opts.on('--mmproj FILE', 'Accept images, encoded with this vision projector GGUF (default off)') do |file|
     raise OptionParser::InvalidArgument, 'mmproj file not found' unless File.file?(file)
     server_options[:mmproj] = file
-  end unless metal
+  end
 
   opts.separator ''
   opts.separator 'Stdin generation options'

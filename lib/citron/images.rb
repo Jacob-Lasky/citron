@@ -73,6 +73,7 @@ module Citron
   # its tokens (t, h, w) offsets from there, and advances by its n_pos.
   class RotaryPositions
     WORDS = 5 # per slot: t, h, w, then the next position and the image base after it
+    GRAPH_WORDS = 6 # (t,h,w) for the token and the first member of its pool
 
     attr_reader :ids
 
@@ -91,7 +92,8 @@ module Citron
       @ids.slice!(n..)
     end
 
-    # Follow a token history, keeping the common prefix.
+    # Follow a token history, keeping the common prefix. Return the graph
+    # words for the changed suffix, just as append does.
     def sync(tokens)
       n = 0
       n += 1 while n < size && n < tokens.size && @ids[n] == tokens[n]

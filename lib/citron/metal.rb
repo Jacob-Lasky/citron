@@ -30,7 +30,8 @@ module Citron
     def main(id) = @main.packed([id].pack('L'))
 
     def tokens(ids)
-      packed,rows = ple_rows(ids)
+      # Image IDs are cache keys. The n-gram history sees <|image_pad|>.
+      packed,rows = ple_rows(ids.any?(&:negative?) ? Images.plain(ids) : ids)
       [@main.packed(packed),@shard.packed(rows)]
     end
   end
@@ -99,7 +100,7 @@ module Citron
 
     # Metal always prefills. With cpu_threads the CPU decodes, attached to the
     # Metal device's weights and arena: the handoff copies nothing.
-    def initialize(model,capacity,batch,sampling,mtp:false,cpu_threads:nil,gpu_experts:0,gpu_dense:nil)
+    def initialize(model,capacity,batch,sampling,mtp:false,cpu_threads:nil,gpu_experts:0,gpu_dense:nil,images:nil)
       if cpu_threads
         raise ArgumentError, 'CPU decoding requires ARM dot product and BF16' unless defined?(CPUDevice)
         cpu_threads = CPUDevice.performance_cores if cpu_threads == :auto
@@ -125,7 +126,9 @@ module Citron
       @mtp, @cpu = mtp, !!cpu_threads
       @sampling, @batch, @capacity = sampling, batch, capacity
       @tokens = []
-      @graph = MetalGraph.new(model,capacity,batch,mtp:mtp,cpu_decode:@cpu)
+      @images = images
+      @rope = RotaryPositions.new(images)
+      @graph = MetalGraph.new(model,capacity,batch,mtp:mtp,cpu_decode:@cpu,vision:!!images)
       @state_bytes = @graph.state_bytes
       @embedding = MetalEmbedding.new(model)
       @initial = @embedding.checkpoint
@@ -198,6 +201,9 @@ module Citron
       @device.write(0,ranges ? ranges.fetch(0) : "\0"*@state_bytes)
       @embedding.restore(history || @initial)
       @tokens.slice!(n..)
+      # Resuming a parked session replaces the token history before rewind.
+      # Rebuild only the changed suffix, including pools crossing its boundary.
+      write_positions(@device,@rope.sync(@tokens))
     end
 
     def prefill(ids)
@@ -263,6 +269,7 @@ module Citron
         else
           @device.copy(0,@graph.rollback*4,@graph.rollback_bytes)
           @tokens.pop
+          @rope.truncate(position)
           @embedding.restore(history)
           @embedding.advance_history(anchor)
           remember(0)
@@ -281,15 +288,17 @@ module Citron
     end
 
     def propose(anchor,sampling)
+      @device.write(@graph.image_mask*4,"\0"*4) if @images
       @device.write(@graph.input*4,@embedding.main(anchor))
       draft(position-1,1,true)
       sampling.target(candidates(0,@tokens.last(Sampling::HISTORY-1)+[anchor]))
     end
 
     def candidates(row,tokens)
+      history = @sampling.penalties? ? tokens.last(Sampling::HISTORY) : []
+      history = Images.plain(history) if @images && !history.empty?
       @device.candidates((@graph.logits+row*MetalGraph::VOCAB)*4,MetalGraph::VOCAB,@sampling.top_k,
-                         @sampling.penalties? ? tokens.last(Sampling::HISTORY).uniq : [],
-                         @sampling.presence_penalty,@sampling.repetition_penalty)
+                         history.uniq,@sampling.presence_penalty,@sampling.repetition_penalty)
     end
 
     # Prompt chunks draft on Metal; decoding drafts one token on the decoder.
@@ -310,6 +319,12 @@ module Citron
       @device.copy(@graph.previous*4,(@graph.hidden+row*8192)*4,8192*4)
     end
 
+    def write_positions(device,words)
+      # Both append and sync return the new suffix ending at the current slot.
+      offset = (@graph.rope_input+@rope.size*RotaryPositions::GRAPH_WORDS)*4-words.bytesize
+      device.write(offset,words) unless words.empty?
+    end
+
     # Prompt chunks (head false) run on Metal; steps and verification on the
     # decoder, which is the CPU when one is attached.
     def submit(ids,data,head,verify:false)
@@ -318,6 +333,15 @@ module Citron
       device = prefill ? @gpu : @device
       device.write(@graph.input*4,data.first)
       device.write(@graph.ple*4,data.last)
+      if @images
+        mask = ids.map.with_index do |id,i|
+          next 0 unless id.negative?
+          device.write((@graph.image_rows+i*2048)*4,@images.row(id))
+          1
+        end
+        device.write(@graph.image_mask*4,mask.pack('f*'))
+      end
+      write_positions(device,@rope.append(ids))
       if @cpu && !prefill
         verify ? @device.verify(position) : @device.run(position,head)
       else

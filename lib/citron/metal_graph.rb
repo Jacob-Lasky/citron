@@ -1,4 +1,5 @@
 require_relative 'weights'
+require_relative 'images'
 
 module Citron
   class MetalGraph
@@ -30,9 +31,10 @@ module Citron
     DEFAULT_BATCH = 768
     ATTENTION_BATCH = 128
     attr_reader :ranges, :weight_bytes, :arena_bytes, :state_bytes, :input, :ple, :logits, :hidden, :previous, :rollback, :rollback_bytes
+    attr_reader :rope_input, :image_mask, :image_rows
 
     # cpu_decode: Metal prefills and the CPU decodes in the same memory.
-    def initialize(model, capacity, batch, mtp:false, cpu:false, cpu_decode:false)
+    def initialize(model, capacity, batch, mtp:false, cpu:false, cpu_decode:false, vision:false)
       @cpu = cpu
       raise ArgumentError, 'Metal context must be 1..262144' unless capacity.between?(1,262144)
       raise ArgumentError, 'Metal batch must be 1..1024' unless batch.between?(1,1024)
@@ -74,6 +76,12 @@ module Citron
       @pools = (capacity+3)/4
       @cache = @state.size.times.map { |i| [alloc(capacity*272),alloc(@pools*64)] if @recurrent[i]==0 }
       @input, @ple = alloc(batch*288), alloc(batch*288)
+      # Each physical KV slot has a (t,h,w) triple for itself and its pool.
+      @rope_input = alloc(capacity*RotaryPositions::GRAPH_WORDS)
+      if vision
+        @image_mask = alloc(batch)
+        @image_rows = alloc(batch*2048)
+      end
       @logits = alloc(VOCAB*(mtp ? 2 : 1))
       @base = @cursor
       @peak = @base
@@ -138,7 +146,7 @@ module Citron
           @prefix = 'blk.40.'
           @cursor = @scratch
           emb = tmp(2048)
-          op('embedding',1,@input+skip*288,emb,2048)
+          embedding(skip,emb,1)
           e = norm(emb,'nextn.enorm',2048,1)
           h = norm(@previous+skip*8192,'nextn.hnorm',8192,1)
           joined = tmp(16384)
@@ -152,7 +160,7 @@ module Citron
           end
           layer(40,cache_only:!head)
         else
-          op('embedding',4,@input+row*288,@residual,8192)
+          embedding(row,@residual,4)
           40.times { |i| layer(i,row:row) }
         end
         if head
@@ -308,9 +316,14 @@ module Citron
       [x,down]
     end
 
+    def embedding(row,dest,copies)
+      op('embedding',copies,@input+row*288,dest,2048*copies,
+         @image_mask ? @image_mask+row : 0, @image_rows ? @image_rows+row*2048 : 0)
+    end
+
     def ple_layer(row)
       emb = tmp(2048)
-      op('embedding',1,@ple+row*288,emb,2048)
+      op('embedding',1,@ple+row*288,emb,2048,0,0)
       raw = matrix('ple_key',emb,2048,8192)
       key = norm(raw,'ple_norm_key')
       query = norm(@residual,'ple_norm_query',dest:raw)
@@ -338,7 +351,7 @@ module Citron
 
     def rope(x,name,dim,heads,stride)
       result = tmp(dim*heads)
-      op('rope',heads,x,weight(name+'.weight',[dim]),result,dim,heads,stride)
+      op('rope',heads,x,weight(name+'.weight',[dim]),result,dim,heads,stride,@rope_input)
       result
     end
 
@@ -348,7 +361,7 @@ module Citron
       v = matrix('attn_v',x,2048,512)
       op('cache_kv',32,k,v,kv)
       index_k = matrix('indexer.k_proj',x,2048,128)
-      op('pool_keys',1,index_k,weight('indexer.k_norm.weight',[128]),@state[i],keys,@rollback,rows:1)
+      op('pool_keys',1,index_k,weight('indexer.k_norm.weight',[128]),@state[i],keys,@rollback,@rope_input,rows:1)
       return if cache_only
       qg = matrix('attn_q',x,2048,8192)
       q = rope(qg,'attn_q_norm',256,16,512)

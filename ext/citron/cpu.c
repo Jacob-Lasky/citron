@@ -71,6 +71,7 @@ struct CPU {
     Command *cmd, *active, *draft, *verify;
     int draft_prompt, draft_total;
     int prompt, total, end, pos;
+    const uint32_t *positions;
     float cs[2][2][64];
     block_q8_0 mix_input[2][256];
     // One epoch per cache line. The low bit indicates possible sleepers.
@@ -185,6 +186,10 @@ static void compile(CPU *d, Command *c, VALUE cmd, void *tmp) {
         check(p[2] == 8192 || p[2] == 2048);
         A(0, 288);
         A(1, p[2]);
+        if (p[3]) {
+            A(3, 1);
+            A(4, 2048);
+        }
         break;
     case OP_rms:
         check(p[3] == 4 || p[3] == 1);
@@ -275,6 +280,8 @@ static void compile(CPU *d, Command *c, VALUE cmd, void *tmp) {
         A(0, p[4] ? (p[4] - 1) * p[5] + p[3] : 0);
         W(1, p[3]);
         A(2, p[3] * p[4]);
+        A(6, d->cap * 6);
+        d->positions = (const uint32_t *)(d->a + p[6]);
         break;
     case OP_cache_kv:
         A(0, 512);
@@ -1068,7 +1075,13 @@ static void execute(CPU *d, int id) {
         else
             switch (c->op) {
             case OP_embedding:
-                EACH(j, p[2] / 2048) iq4_row((const void *)A(0), A(1) + j * 2048, 2048);
+                EACH(j, p[2] / 2048) {
+                    float *out = A(1) + j * 2048;
+                    if (p[3] && *A(3))
+                        memcpy(out, A(4), 2048 * sizeof(float));
+                    else
+                        iq4_row((const void *)A(0), out, 2048);
+                }
                 break;
             case OP_join_mtp:
                 EACH(j, 8) memcpy(A(2) + 2048 * j, j % 2 ? A(1) + 2048 * (j / 2) : A(0), 2048 * sizeof(float));
@@ -1349,11 +1362,13 @@ static void *forward(void *arg) {
     if (d->offload || head)
         citron_hybrid_begin(d->hybrid, 1 + verify, d->pos, d->gpu_count, d->metal_dense,
                             !head ? CITRON_SKIP_HEAD : d->offload ? CITRON_WITH_HEAD : CITRON_HEAD_ONLY);
-    for (int i = 0; i < 32; i++) {
+    // Interleaved M-RoPE uses t, h, w in turn. The second triple belongs
+    // to the first key in the four-token pool ending at this slot.
+    for (int i = 0; d->positions && i < 32; i++) {
         float freq = powf(1e7f, -i / 32.f);
         for (int row = 0; row <= verify; row++)
             for (int j = 0; j < 2; j++) {
-                float theta = (d->pos + row - 3 * j) * freq;
+                float theta = d->positions[(d->pos + row) * 6 + 3 * j + i % 3] * freq;
                 d->cs[row][j][i] = cosf(theta);
                 d->cs[row][j][32 + i] = sinf(theta);
             }

@@ -97,6 +97,41 @@ class ServerTest < Minitest::Test
     assert_equal 1,frames.map { |f| f['id'] }.uniq.size
   end
 
+  def test_metal_image_chat_and_session_restore
+    path,projector = ENV.values_at('CITRON_METAL_MODEL','CITRON_MMPROJ')
+    skip unless path && projector && defined?(Citron::MetalDevice)
+    server = Citron::Server.new(path,context_size:4096,mmproj:projector,mtp:true,temperature:0,reasoning:'off')
+    props = Response.new(200)
+    server.handle(Request.new('/props','GET'),props)
+    assert JSON.parse(props.body).dig('modalities','vision')
+    image = lambda do |file|
+      bytes = File.binread(File.expand_path("../deps/llama.cpp/#{file}",__dir__))
+      mime = file.end_with?('.png') ? 'png' : 'jpeg'
+      {type:'image_url',image_url:{url:"data:image/#{mime};base64,#{Base64.strict_encode64(bytes)}"}}
+    end
+    paper = image.call('tools/mtmd/tests/test-1-positive.png')
+    landscape = image.call('ui/apps/chat/tests/stories/fixtures/assets/1.jpg')
+    ask = lambda do |key,picture|
+      content = [picture,{type:'text',text:'Which of these is shown in the image? Answer in one word. Newspaper, landscape, or cat?'}]
+      data = {messages:[{role:'user',content:content}],max_tokens:8,prompt_cache_key:key}
+      res = Response.new(200)
+      server.handle(Request.new('/v1/chat/completions','POST',JSON.generate(data)),res)
+      assert_equal 200,res.status,res.body
+      body = JSON.parse(res.body)
+      [body.dig('choices',0,'message','content'),body.dig('usage','prompt_tokens_details','cached_tokens')]
+    end
+    answer,_ = ask.call('a',paper)
+    assert_match(/newspaper/i,answer)
+    other,_ = ask.call('b',landscape)
+    assert_match(/landscape/i,other)
+    restored,cached = ask.call('a',paper)
+    assert_equal answer,restored
+    assert_operator cached,:>,0
+    assert_equal other,ask.call('a',landscape).first
+  ensure
+    server&.close
+  end
+
   def test_disconnect_during_prefill_and_decode
     path = ENV['CITRON_METAL_MODEL']
     skip unless path && defined?(Citron::MetalDevice)

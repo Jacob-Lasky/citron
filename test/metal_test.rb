@@ -55,6 +55,44 @@ class MetalTest < Minitest::Test
     dev&.close
   end
 
+  def test_multimodal_rotary_positions
+    skip unless defined?(MetalDevice) && defined?(CPUDevice)
+    # Slot 7 closes a pool whose first key has different coordinates.
+    # With unit weights and inputs, the first 32 outputs are cos - sin.
+    input,rotated,hist,keys,positions = 0,128,256,768,896
+    ops = [['rope',1,1,[input,0,rotated,128,1,128,positions].pack('L*')],
+           ['pool_keys',1,1,[input,0,hist,keys,0,positions].pack('L*')]]
+    Tempfile.create('metal-rope') do |f|
+      f.write(Array.new(1024,1.0).pack('f*'))
+      f.flush
+      gpu = MetalDevice.open(MetalGraph.source,f.fileno,[0,f.size],4096)
+      cpu = CPUDevice.attach(gpu,8,2,ops,0)
+      gpu.write(input*4,Array.new(128,1.0).pack('f*'))
+      gpu.write(hist*4,Array.new(512,1.0).pack('f*'))
+      [gpu,cpu].each do |device|
+        run = lambda do |own,first|
+          device.write((positions+7*6)*4,(own+first).pack('L*'))
+          device == gpu ? gpu.submit(ops,7,1,false) : cpu.run(7,true)
+          device.wait
+          [device.read(rotated*4,128*4).unpack('f*'),device.read((keys+64)*4,256)]
+        end
+        own = [9,12,14]
+        first = [5,8,11]
+        x,pool = run.call(own,first)
+        32.times do |i|
+          theta = own[i%3] * 1e7**(-i/32.0)
+          assert_in_delta Math.cos(theta)-Math.sin(theta),x[i],1e-5
+          assert_in_delta Math.cos(theta)+Math.sin(theta),x[i+32],1e-5
+        end
+        assert_equal pool,run.call(first,first).last
+        refute_equal pool,run.call(own,own).last
+      end
+    ensure
+      cpu&.close
+      gpu&.close
+    end
+  end
+
   def test_pool_selection
     skip unless defined?(MetalDevice)
     # Up to 16,384 pools the kernel searches registers; beyond 64K
@@ -326,6 +364,7 @@ class MetalGenerationTest < Minitest::Test
     assert_raises(ArgumentError) { dev.metal_experts = 1 }
     graph = target.instance_variable_get(:@graph)
     embedding = target.instance_variable_get(:@embedding)
+    dev.write(graph.rope_input*4,RotaryPositions.new.append([1,118,235]))
     forward = lambda do |ids,pos|
       main,ple = embedding.tokens(ids)
       dev.write(graph.input*4,main)

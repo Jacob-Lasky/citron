@@ -16,7 +16,7 @@ Throughput in tokens/s with 65,024-token prompts in the default 64K window.
 - Enable multi-token prediction with `--mtp`.
 - Contexts up to 256K cost about 0.7 GiB per additional 64K tokens.
 - The server caches four sessions by default and stores inactive sessions on disk.
-- The default macOS backend (Metal) does not support image input.
+- For [image input](benchmark-macbook.md#image-input), start the server with `--mmproj` and [ggml-org’s Q8_0 projector (586 MiB)](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf).
 
 The rest of this README is unchanged from upstream.
 

@@ -37,6 +37,7 @@ rng = Random.new(17)
 (ARGV[2]=='decode' ? [1] : [1,batch]).each do |n|
   pos = Integer(ARGV[3] || 0)
   ops = graph.commands(pos,n,n==1)
+  dev.write(graph.rope_input*4,RotaryPositions.new.append(Array.new(pos+n,0)))
   data = embedding.tokens(Array.new(n) { rng.rand(100000) })
   dev.write(graph.input*4,data.first)
   dev.write(graph.ple*4,data.last)

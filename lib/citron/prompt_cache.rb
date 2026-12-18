@@ -212,7 +212,7 @@ module Citron
         require_relative 'metal'
         unless @target
           @target = MetalTarget.new(@model,@capacity,MetalGraph::DEFAULT_BATCH,sampling,mtp:@mtp,gpu_experts:@gpu_experts,gpu_dense:@gpu_dense,
-                                    cpu_threads:Generation.decode_threads(@cpu_threads))
+                                    cpu_threads:Generation.decode_threads(@cpu_threads),images:@images)
           @lifetime = Compute::Lifetime.new
           @lifetime.defer { @target.close }
         end

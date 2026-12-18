@@ -106,7 +106,7 @@ module Citron
                    reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
       if defined?(MetalDevice)
         raise ArgumentError, 'Metal context must be 1..262144' unless context_size.between?(1,262144)
-        raise ArgumentError, 'Metal supports the standard target only' if draft || looped || langfix || gpu_index || mmproj
+        raise ArgumentError, 'Metal supports the standard target only' if draft || looped || langfix || gpu_index
       elsif mtp
         raise ArgumentError, "MTP requires Metal"
       end
@@ -184,7 +184,7 @@ module Citron
 
     def properties
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
-       modalities: {vision: false, audio: false, video: false},
+       modalities: {vision: !!@images, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
        default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed || -1,

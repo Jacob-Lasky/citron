@@ -92,6 +92,16 @@ Metal uses one shared allocation for packed weights. The 32 MiB n-gram cache and
 
 All weights use the CPU decoder's layout, packed in memory at load without changing either file, and the Metal kernels read the same layout. The CPU kernels quantize activations, so greedy outputs can differ from `--decode gpu`. See the [CPU measurements](#cpu-generation-on-m4-pro) and the [MTP comparison](#cpu-mtp-on-m4-pro).
 
+### Image input
+
+Download [ggml-org’s Q8_0 projector](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf) and start the server with it.
+
+```sh
+bin/citron --model "$model" --listen --mmproj /path/to/mmproj-Qwen4-35B-A3B-Q8_0.gguf
+```
+
+Send images as base64 data URLs in `image_url` parts of chat messages. The CPU encodes images with llama.cpp’s memory-mapped projector. Metal processes the resulting embeddings alongside text. All three decode modes support images with or without `--mtp`.
+
 ### Testing the Vulkan backend on macOS
 
 Developers can use MoltenVK to test the Linux backend on Apple silicon, including session restore. Set `model` to the first GGUF shard.

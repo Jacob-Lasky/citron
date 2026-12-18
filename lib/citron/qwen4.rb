@@ -156,7 +156,7 @@ module Citron
     # Per token: its own rotary (t, h, w), then that of the first member of
     # the four-key pool it completes. The shaders take pair k's angle from
     # component k%3, which matches interleaved sections [11, 11, 10] of 64.
-    ROPE_WORDS = 6
+    ROPE_WORDS = RotaryPositions::GRAPH_WORDS
     def rope_position
       @rope_input ||= begin
         unless meta('rope.dimension_sections').first(3) == [11,11,10] && meta('rope.dimension_count') == 64

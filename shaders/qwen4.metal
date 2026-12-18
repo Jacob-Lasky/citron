@@ -237,7 +237,11 @@ PROMPT(mm_bf16, F_BF16, 4, float4)
 PROMPT(mm_pair_bf16, F_BF16, 2, float2)
 
 OP(embedding) {
-
+    if(p[3] && a[p[3]+t]!=0) {
+        for(uint i=lane;i<2048;i+=32)
+            a[p[1]+t*p[2]+row*2048+i]=a[p[4]+t*2048+i];
+        return;
+    }
     device const block_iq4_nl *src=(device const block_iq4_nl *)(a+p[0])+t*64;
     for (uint i=lane;i<128;i+=32) {
         float4x4 v;
@@ -440,13 +444,15 @@ inline float rotate(float x, float other, uint i, uint pos) {
 
 OP(rope) {
     uint dim=p[3], off=(t*p[4]+row);
+    // Both halves of a rotary pair use the same interleaved (t,h,w) axis.
+    uint pos=as_type<uint>(a[p[6]+6*(b.pos+t)+lane%3]);
     device float *x=a+p[0]+off*p[5];
     float s=0;
     for(uint i=lane;i<dim;i+=32) s+=x[i]*x[i];
     float inv=rsqrt(simd_sum(s)/dim+eps);
     for(uint i=lane;i<dim;i+=32) {
         uint j=i^32;
-        a[p[2]+off*dim+i]=rotate(x[i]*W(1)[i],x[j]*W(1)[j],i,b.pos+t)*inv;
+        a[p[2]+off*dim+i]=rotate(x[i]*W(1)[i],x[j]*W(1)[j],i,pos)*inv;
     }
 }
 
@@ -477,7 +483,8 @@ OP(pool_keys) {
         if(pos%4!=3) continue;
         float inv=rsqrt(simd_sum(dot(sum,sum))/128+eps);
         for(uint k=0;k<4;k++) sum[k]*=inv*W(1)[32*k+lane];
-        for(uint k=0;k<4;k++) keys[(pos/4)*128+32*k+lane]=rotate(sum[k],sum[k^1],32*k+lane,pos-3);
+        uint first=as_type<uint>(a[p[5]+6*pos+3+lane%3]);
+        for(uint k=0;k<4;k++) keys[(pos/4)*128+32*k+lane]=rotate(sum[k],sum[k^1],32*k+lane,first);
     }
 }
 
