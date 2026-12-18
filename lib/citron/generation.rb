@@ -5,7 +5,7 @@ module Citron
   module Generation
     extend self
 
-    def run(path, prompt, limit=nil, context_size: nil, cpu_threads: nil, gpu_experts: 0, mtp: false, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
+    def run(path, prompt, limit=nil, context_size: nil, cpu_threads: nil, gpu_experts: :auto, gpu_dense: nil, mtp: false, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
             seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil, **sampling_options)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
       sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
@@ -15,7 +15,7 @@ module Citron
       validate_model(model, capacity)
       vocab = Vocab.open(path)
       ids = Vocab.tokens(vocab, sampling.format_prompt(text))
-      generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, cpu_threads: cpu_threads, gpu_experts: gpu_experts, mtp: mtp, draft: draft, langfix: langfix, looped: looped,
+      generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, cpu_threads: cpu_threads, gpu_experts: gpu_experts, gpu_dense: gpu_dense, mtp: mtp, draft: draft, langfix: langfix, looped: looped,
                seed: seed, prefill_batch: prefill_batch, gpu_index: gpu_index, start: start,
                dflash2_width: dflash2_width, dflash2_confidence: dflash2_confidence, dflash2_adaptive: dflash2_adaptive) do |id|
         STDOUT.write(Vocab.piece(vocab,id))
@@ -31,7 +31,7 @@ module Citron
       raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
     end
 
-    def generate(model, vocab, ids, limit, sampling:, capacity:, cpu_threads: nil, gpu_experts: 0, mtp: false, draft: nil, langfix: false, looped: nil, seed: draft ? 42 : 1,
+    def generate(model, vocab, ids, limit, sampling:, capacity:, cpu_threads: nil, gpu_experts: :auto, gpu_dense: nil, mtp: false, draft: nil, langfix: false, looped: nil, seed: draft ? 42 : 1,
                  gpu_index: nil, prefill_batch: nil, dflash2_width: nil, dflash2_confidence: nil,
                  dflash2_adaptive: nil, start: clock, &emit)
       raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
@@ -52,7 +52,7 @@ module Citron
       limit = [limit || capacity, available].min
       if defined?(MetalDevice)
         raise ArgumentError, 'Metal supports the standard target only' if draft || looped || langfix || gpu_index
-        return metal(model,vocab,ids,limit,sampling,capacity,prefill_batch,seed,start,mtp,cpu_threads,gpu_experts,&emit)
+        return metal(model,vocab,ids,limit,sampling,capacity,prefill_batch,seed,start,mtp,cpu_threads,gpu_experts,gpu_dense,&emit)
       end
       raise ArgumentError, "MTP requires Metal" if mtp
       batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
@@ -95,12 +95,12 @@ module Citron
       cpu_threads || (defined?(CPUDevice) ? :auto : nil)
     end
 
-    def metal(model,vocab,ids,limit,sampling,capacity,batch,seed,start,mtp,cpu_threads,gpu_experts)
+    def metal(model,vocab,ids,limit,sampling,capacity,batch,seed,start,mtp,cpu_threads,gpu_experts,gpu_dense)
       require_relative 'metal'
       cpu_threads = Generation.decode_threads(cpu_threads)
       batch ||= MetalGraph::DEFAULT_BATCH
       target = MetalTarget.new(model,capacity,batch,sampling,mtp:mtp,cpu_threads:cpu_threads,
-                               gpu_experts:gpu_experts)
+                               gpu_experts:gpu_experts,gpu_dense:gpu_dense)
       rng = Random.new(seed)
       ready = clock
       warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start,ids.size,batch,capacity]

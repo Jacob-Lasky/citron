@@ -7,6 +7,7 @@ require_relative '../lib/citron/sampling'
 model = nil
 limit = nil
 metal = Citron::METAL
+decode = 'hybrid'
 context_size = metal ? 65_536 : 262_144
 gpu_index = nil
 listen = false
@@ -38,6 +39,25 @@ parser = OptionParser.new do |opts|
   opts.on('--model PATH', 'Target GGUF (first shard, required)') { |path| model = path }
   opts.on('--context-size N', Integer, "Context capacity in tokens (default #{context_size})") { |n| context_size = n }
   if metal
+    opts.separator ''
+    opts.separator 'Decode options'
+    opts.on('--decode MODE', 'hybrid (default), cpu or gpu') do |mode|
+      raise OptionParser::InvalidArgument, 'expected hybrid, cpu or gpu' unless %w[hybrid cpu gpu].include?(mode)
+      decode = mode
+    end
+    opts.on('--hybrid-experts N', 'Metal expert work in eighths, 0..8 (fractional) or auto (default)') do |v|
+      n = v=='auto' ? :auto : Float(v,exception:false)
+      raise OptionParser::InvalidArgument, 'expected auto or a number in 0..8' unless n==:auto || n&.between?(0,8)
+      request_defaults[:gpu_experts] = n
+    end
+    opts.on('--hybrid-dense N', 'Metal dense projections in eighths, 0..8 (integer) or auto (default)') do |v|
+      raise OptionParser::InvalidArgument, 'expected auto or an integer in 0..8' unless /\A(auto|[0-8])\z/.match?(v)
+      request_defaults[:gpu_dense] = v=='auto' ? :auto : v.to_i
+    end
+    opts.on('--cpu-threads N', Integer, 'CPU workers for CPU or hybrid decode (default one per performance core)') do |v|
+      raise OptionParser::InvalidArgument, 'expected 1..64 CPU threads' unless v.between?(1,64)
+      request_defaults[:cpu_threads] = v
+    end
     opts.on('--mtp', 'Use the embedded drafter on Metal or CPU (one proposal)') { request_defaults[:mtp] = true }
   else
     gpu_help = Citron::MOLTENVK ? 'MoltenVK GPU index' : 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)'
@@ -80,17 +100,6 @@ parser = OptionParser.new do |opts|
     server_options[:mmproj] = file
   end unless metal
 
-  if metal
-    opts.on('--cpu-threads N', Integer, 'Decode on the CPU with N threads (default one per performance core)') do |v|
-      request_defaults[:cpu_threads] = v
-    end
-    opts.on('--gpu-decode', 'Decode on Metal instead of the CPU') { request_defaults[:cpu_threads] = false }
-    opts.on('--gpu-experts N', Integer, 'Run attention, N routed experts and N/8 of dense projection rows on Metal (1..8, 0 disables, requires at least 2 CPU threads)') do |n|
-      raise OptionParser::InvalidArgument, 'expected 0..8 GPU experts' unless n.between?(0,8)
-      request_defaults[:gpu_experts] = n
-    end
-  end
-
   opts.separator ''
   opts.separator 'Stdin generation options'
   opts.on('--prefill-batch N', Integer, 'Prompt batch width (default automatic)') { |v| generation_options[:prefill_batch] = v }
@@ -108,10 +117,24 @@ abort "missing required option: --model PATH\n#{parser}" unless model
 abort parser.to_s unless ARGV.empty?
 abort '--max-output-tokens must be positive' if limit && !limit.positive?
 abort '--context-size must be positive' unless context_size.positive?
-if request_defaults.fetch(:gpu_experts, 0).positive?
-  threads = request_defaults[:cpu_threads]
-  abort '--gpu-experts cannot be combined with --gpu-decode' if threads == false
-  abort '--gpu-experts requires at least 2 CPU threads' if threads && threads < 2
+if decode!='hybrid' && (request_defaults.key?(:gpu_experts) || request_defaults.key?(:gpu_dense))
+  abort '--hybrid-experts and --hybrid-dense require --decode hybrid'
+end
+case decode
+when 'gpu'
+  abort '--cpu-threads cannot be combined with --decode gpu' if request_defaults[:cpu_threads]
+  request_defaults[:cpu_threads] = false
+when 'cpu'
+  request_defaults[:cpu_threads] ||= :auto
+  request_defaults[:gpu_experts] = 0
+when 'hybrid'
+  if metal
+    request_defaults[:gpu_experts] ||= :auto
+    request_defaults[:gpu_dense] ||= :auto
+    if request_defaults[:cpu_threads]==1 && (request_defaults[:gpu_experts]!=:auto || request_defaults[:gpu_dense]!=:auto)
+      abort 'a fixed hybrid split requires at least 2 CPU threads'
+    end
+  end
 end
 
 begin
