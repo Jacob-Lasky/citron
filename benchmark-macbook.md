@@ -80,6 +80,8 @@ echo 'Write a Ruby method that adds two numbers.' | bin/citron --model "$model" 
 ruby test/metal_test.rb "$model"
 ```
 
+To run `rake test` with Minitest 6, first run `gem install minitest minitest-mock webrick`. Minitest 5 includes `minitest/mock`.
+
 On macOS the CLI and server default to `--decode hybrid`. The CPU uses one worker per performance core. Use `--cpu-threads N` to change the worker count or `--decode gpu` for full Metal generation. CPU generation needs ARM dot product and BF16 support. Ordinary decoding skips the MTP weights and state. Add `--mtp` to try a single speculative token per step. This costs about 610 MiB extra at 65,536 tokens. For HTTP serving install the `webrick` gem, run `rake chat_ui` and start `bin/citron --model "$model" --listen`. The DFlash2, three-pass adapter and LangFix options in the [README](README.md) require Vulkan.
 
 The server accepts concurrent clients and processes one generation at a time. Set `prompt_cache_key` or the `X-Conversation-ID` header to identify a conversation across requests. Without a key, Citron matches sessions by prompt prefix. `--cache-sessions` defaults to four, including the active session.
