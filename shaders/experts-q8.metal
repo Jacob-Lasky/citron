@@ -133,7 +133,7 @@ inline float project(device const float *w,uint r,thread const Q8 *q,ushort lane
 
 template<int F, int N>
 inline void gate_q8(device const float *w, device float *a, constant uint *p,
-                    uint t, uint tg, ushort sg, ushort lane, uint expert) {
+                    uint t, uint tg, ushort sg, ushort lane, uint expert, uint slots) {
     uint slot=tg/(64/N);
     Q8 q[2];
     for (ushort k=0;k<2;k++) quantize((device const float4 *)(a+p[2]+t*2048)+(lane+32*k)*8,q[k]);
@@ -141,7 +141,7 @@ inline void gate_q8(device const float *w, device float *a, constant uint *p,
         uint r=((tg%(64/N))*8+sg)*N+j;
         float g=project<F,true>(w+p[0],expert*512+r,q,lane);
         float u=project<F,true>(w+p[1],expert*512+r,q,lane);
-        if (!lane) a[p[3]+(8*t+slot)*512+r]=g*cpu_sigmoid(g)*u;
+        if (!lane) a[p[3]+(slots*t+slot)*512+r]=g*cpu_sigmoid(g)*u;
     }
 }
 
@@ -161,7 +161,7 @@ kernel void q8_moe_gate_iq1_s(MOE_ARGS) {
         a[p[5]+8*t+tid]=ids[tid];
         a[p[6]+8*t+tid]=probs[tid];
     }
-    gate_q8<IQ1S,16>(w,a,p,t,tg,sgi,lane,ids[tg/4]);
+    gate_q8<IQ1S,16>(w,a,p,t,tg,sgi,lane,ids[tg/4],8);
 }
 #else
 template<int F, int N>
@@ -177,18 +177,96 @@ inline void down_q8(device const float *w, device float *a, constant uint *p,
     }
 }
 
+// When both tokens chose this expert, reuse each weight block and
+// its grid lookups. Each component keeps the single-row FMA order.
+template<int F,bool gate>
+inline float2 project_pair(device const float *w,uint r,thread const Q8 &x,thread const Q8 &y,ushort lane,
+                           ushort k,float2 acc) {
+    float d;
+    uint block=r*(gate ? 8 : 2)+4*k+((lane/8)%(gate ? 4 : 2));
+    int2 s;
+    s.x=partial<F>(w,block,lane%8,x,d);
+    s.y=partial<F>(w,block,lane%8,y,d);
+    for (ushort o=4;o;o>>=1) s+=simd_shuffle_xor(s,o);
+    for (ushort j=0;j<(gate ? 4 : 2);j++) {
+        ushort src=(gate ? 0 : lane&16)+8*j;
+        acc=fma(simd_shuffle(d*float2(x.d,y.d),src),float2(simd_shuffle(s,src))*0.125f,acc);
+    }
+    return acc;
+}
+
+template<int F, int N>
+inline void hybrid_gate(device const float *w, device float *a, constant uint *p,
+                        uint2 tg, ushort sg, ushort lane) {
+    uint slot=tg.x/(64/N), count=p[5];
+    device const float *ids=a+p[4]+slot;
+    if (ids[tg.y*count]<0) return; // CPU handles this slot.
+    if (p[6]==1 || ids[0]!=ids[count]) {
+        gate_q8<F,N>(w,a,p,tg.y,tg.x,sg,lane,uint(ids[tg.y*count]),count);
+        return;
+    }
+
+    float2 gate[N/2]={},up[N/2]={};
+    uint first=((tg.x%(64/N))*8+sg)*N+tg.y*(N/2);
+    for (ushort k=0;k<2;k++) {
+        Q8 x,y;
+        device const float4 *in=(device const float4 *)(a+p[2])+(lane+32*k)*8;
+        quantize(in,x);
+        quantize(in+512,y);
+        for (ushort j=0;j<N/2;j++) {
+            uint row=uint(ids[0])*512+first+j;
+            gate[j]=project_pair<F,true>(w+p[0],row,x,y,lane,k,gate[j]);
+            up[j]=project_pair<F,true>(w+p[1],row,x,y,lane,k,up[j]);
+        }
+    }
+    for (ushort j=0;j<N/2;j++) {
+        uint r=first+j;
+        float2 g=gate[j],u=up[j];
+        if (!lane) {
+            a[p[3]+slot*512+r]=g.x*cpu_sigmoid(g.x)*u.x;
+            a[p[3]+(count+slot)*512+r]=g.y*cpu_sigmoid(g.y)*u.y;
+        }
+    }
+}
+
+template<int F, int N>
+inline void hybrid_down(device const float *w, device float *a, constant uint *p,
+                        uint tg, ushort sg, ushort lane) {
+    uint count=p[4], slot=tg/(128/N);
+    device const float *ids=a+p[3]+slot%count;
+    if (a[p[3]+slot]<0) return;
+    if (p[5]==1 || ids[0]!=ids[count]) {
+        down_q8<F,N>(w,a,p,tg,sg,lane);
+        return;
+    }
+    uint half_row=slot>=count ? N/2 : 0;
+    slot%=count;
+    Q8 x,y;
+    device const float4 *in=(device const float4 *)(a+p[1]+slot*512)+(lane%16)*8;
+    quantize(in,x);
+    quantize(in+count*128,y);
+    for (ushort j=0;j<N/2;j++) {
+        uint r=(((tg%(128/N))*8+sg)*N+j+half_row)*2+lane/16;
+        float2 v=project_pair<F,false>(w+p[0],uint(ids[0])*2048+r,x,y,lane,0,0);
+        if (!(lane%16)) {
+            a[p[2]+slot*2048+r]=v.x;
+            a[p[2]+(count+slot)*2048+r]=v.y;
+        }
+    }
+}
+
 // The hybrid decoder supplies selected IDs and handles the shared branch.
 #define ARGS device const float *w [[buffer(0)]], device float *a [[buffer(1)]], constant uint *p [[buffer(2)]], \
-    uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]
+    uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]
 #define GATE(NAME,F,N) \
 kernel void NAME(ARGS) { \
     if (as_type<uint>(a[0])) return; \
-    gate_q8<F,N>(w,a,p,0,tg,sg,lane,uint(a[p[4]+tg/(64/N)])); \
+    hybrid_gate<F,N>(w,a,p,tg,sg,lane); \
 }
 #define DOWN(NAME,F,N) \
 kernel void NAME(ARGS) { \
     if (as_type<uint>(a[0])) return; \
-    down_q8<F,N>(w,a,p,tg,sg,lane); \
+    hybrid_down<F,N>(w,a,p,tg.x,sg,lane); \
 }
 GATE(moe_gate_iq1_s,IQ1S,4)
 GATE(moe_gate_iq1_m,IQ1M,2)
