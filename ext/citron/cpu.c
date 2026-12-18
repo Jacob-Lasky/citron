@@ -445,14 +445,14 @@ static void projection(CPU *d, const Command *c, int id, int nt) {
 
 // Consume a packed four-row panel for both tokens before advancing.
 // Keep each row's accumulation order identical to ordinary decoding.
-static void verify_projection(CPU *d, const Command *c, int id, int nt) {
+static void verify_projection(CPU *d, const Command *c, const Command *other, int id, int nt) {
     const uint32_t *p = c->p;
     int cols = p[3], rows = cpu_projection_rows(d, c), nb = cols / 256;
     int send = !id && rows != p[4];
     int first = rows / 4 * id / nt * 4, last = rows / 4 * (id + 1) / nt * 4;
     const char *src = (const char *)(d->w + p[0]) + first * c->stride;
-    const float *x = d->a + p[1], *z = d->a + c[1].p[1];
-    float *y = d->a + p[2], *v = d->a + c[1].p[2];
+    const float *x = d->a + p[1], *z = d->a + other->p[1];
+    float *y = d->a + p[2], *v = d->a + other->p[2];
     if (first == last && !send)
         return;
     if (c->op == OP_mv_f32) {
@@ -568,6 +568,33 @@ static void wait_routed(CPU *d, unsigned target) {
         __asm__ volatile("yield");
 }
 
+// Hybrid verification has both inputs available before either expert
+// branch starts. Read each shared Q5_K panel once for the two rows.
+static void shared_input(CPU *d, const Command *c, int id, int nt) {
+    if (d->offload && d->active == d->verify) {
+        const Command *a = c + SHARED_GATE, *b = a + MERGE + 1;
+        verify_projection(d, a, b, id, nt);
+        verify_projection(d, a + 1, b + 1, id, nt);
+        swiglu(d, a + 2, id, nt);
+        swiglu(d, b + 2, id, nt);
+    } else {
+        branch_input(d, c + SHARED_GATE, id, nt, 0);
+    }
+}
+
+static void shared_output(CPU *d, const Command *c, int id, int nt) {
+    if (d->offload && d->active == d->verify) {
+        const Command *b = c + MERGE + 1;
+        verify_projection(d, c + SHARED_DOWN, b + SHARED_DOWN, id, nt);
+        if (id == nt - 1)
+            projection(d, b + SHARED_COEFF, 0, 1);
+    } else {
+        projection(d, c + SHARED_DOWN, id, nt);
+    }
+    if (id == nt - 1)
+        projection(d, c + SHARED_COEFF, 0, 1);
+}
+
 // Above the performance-core count, additional workers sleep between
 // shared experts. They participate in two local barriers per layer and
 // never hold up the main team on attention or dense projections.
@@ -575,7 +602,7 @@ static void shared_workers(CPU *d, int id, int count) {
     unsigned base = 0, ready = 1;
     for (int step = 0; step < d->end; step++) {
         const Command *c = d->active + step;
-        if (!c->split)
+        if (!c->split || (d->offload && c->second))
             continue;
         pthread_mutex_lock(&d->lock);
         while (atomic_load_explicit(&d->routed, memory_order_acquire) < ready) {
@@ -586,13 +613,11 @@ static void shared_workers(CPU *d, int id, int count) {
             pthread_cond_wait(&d->branch, &d->lock);
         }
         pthread_mutex_unlock(&d->lock);
-        branch_input(d, c + SHARED_GATE, id, count, 0);
+        shared_input(d, c, id, count);
         atomic_fetch_add_explicit(&d->shared, 1, memory_order_acq_rel);
         while (atomic_load_explicit(&d->shared, memory_order_acquire) < base + count)
             __asm__ volatile("yield");
-        projection(d, c + SHARED_DOWN, id, count);
-        if (!id)
-            projection(d, c + SHARED_COEFF, 0, 1);
+        shared_output(d, c, id, count);
         atomic_fetch_add_explicit(&d->shared, 1, memory_order_acq_rel);
         base += 2 * count;
         ready += d->primary + 2;
@@ -618,13 +643,14 @@ static int shared_gate_rows(const CPU *d, const Command *gate, int nt) {
 static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned layer) {
     int helpers = d->schedule == HELPERS;
     int gpu = d->offload ? d->metal_experts : 0;
+    int rows = 1 + (d->offload && d->active == d->verify);
+    CitronExpertRow metal[2];
     int routed = helpers || d->offload ? nt : nt - 1;
     int tail = d->offload ? gpu * 512 : shared_gate_rows(d, c + ROUTED_GATE, nt);
     unsigned base = layer * (routed + 1 + helpers);
     if (id == routed) {
-        branch_input(d, c + SHARED_GATE, 0, 1, 0);
-        projection(d, c + SHARED_DOWN, 0, 1);
-        projection(d, c + SHARED_COEFF, 0, 1);
+        shared_input(d, c, 0, 1);
+        shared_output(d, c, 0, 1);
         if (d->schedule == STATIC)
             return;
         if (tail) {
@@ -646,19 +672,26 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
                 pthread_cond_broadcast(&d->branch);
                 pthread_mutex_unlock(&d->lock);
             }
-            if (!d->probe)
-                route(d->a + c->p[0], d->a + c->p[1], d->a + c->p[2]);
+            for (int r = 0; r < rows; r++) {
+                const Command *row = c + r * (MERGE + 1);
+                if (!d->probe)
+                    route(d->a + row->p[0], d->a + row->p[1], d->a + row->p[2]);
+                if (gpu)
+                    metal[r] = (CitronExpertRow){d->a + row[ROUTED_GATE].p[1], d->a + row->p[1] + 8 - gpu,
+                                                d->a + row[ROUTED_DOWN].p[2] + (8 - gpu) * 2048};
+            }
             atomic_store_explicit(&d->routed, base + 1 + helpers, memory_order_release);
             if (gpu)
-                citron_hybrid_send(d->hybrid, layer + 1, d->a + c[ROUTED_GATE].p[1], d->a + c->p[1] + 8 - gpu);
+                citron_hybrid_send(d->hybrid, layer + 1, metal);
         }
         // Give each hybrid worker the same fraction of both kinds of
         // weights. Shared rows can start before the routed IDs arrive.
         if (d->offload && !helpers)
-            branch_input(d, c + SHARED_GATE, id, nt, 0);
+            shared_input(d, c, id, nt);
         if (id)
             wait_routed(d, base + 1 + helpers);
-        branch_input(d, c + ROUTED_GATE, id, routed, tail);
+        for (int r = 0; r < rows; r++)
+            branch_input(d, c + r * (MERGE + 1) + ROUTED_GATE, id, routed, tail);
     }
     // Only the CPU-only, eight-worker helper schedule gives each routed
     // worker a whole expert from gate through down.
@@ -670,22 +703,18 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
     if (d->offload) {
         // The last routed slots belong to Metal.
         int groups = (8 - gpu) * 512;
-        routed_projection(d, c + ROUTED_DOWN, 4 * (groups * id / routed), 4 * (groups * (id + 1) / routed), NULL);
-        if (!helpers) {
-            projection(d, c + SHARED_DOWN, id, nt);
-            if (id == nt - 1)
-                projection(d, c + SHARED_COEFF, 0, 1);
-        }
+        for (int r = 0; r < rows; r++)
+            routed_projection(d, c + r * (MERGE + 1) + ROUTED_DOWN, 4 * (groups * id / routed),
+                              4 * (groups * (id + 1) / routed), NULL);
+        if (!helpers)
+            shared_output(d, c, id, nt);
         if (id || !gpu)
             return;
         uint64_t recv_start = d->measure ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
-        if (!citron_hybrid_receive(d->hybrid, layer + 1, d->a + c[ROUTED_DOWN].p[2] + groups * 4))
+        if (!citron_hybrid_receive(d->hybrid, layer + 1, metal))
             d->failed_at = c;
-        if (recv_start) {
-            unsigned index = d->active == d->verify ? layer / 2 : layer;
-            uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - recv_start;
-            d->ffn_receive_ns[index] = c->second ? d->ffn_receive_ns[index] + elapsed : elapsed;
-        }
+        if (recv_start)
+            d->ffn_receive_ns[layer] = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - recv_start;
     } else if (d->schedule == DYNAMIC) {
         // One initial chunk per routed worker. The shared worker can
         // take any remaining 512-row chunks as soon as it finishes.
@@ -878,6 +907,12 @@ static void execute(CPU *d, int id) {
 #define W(i) (d->w + p[i])
 #define EACH(i, count) for (int i = (int)(count) * id / nt; i < (int)(count) * (id + 1) / nt; i++)
 #define VECTORS(i, count) for (int i = (int)(count) / 4 * id / nt * 4; i < (int)(count) / 4 * (id + 1) / nt * 4; i += 4)
+        // The first hybrid request computed both rows. Keep the two
+        // reductions in their original slot order.
+        if (d->offload && c->split && c->second) {
+            step += MERGE - 1;
+            continue;
+        }
         if (measure && c->op == OP_route)
             begin = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         if (measure && begin && c->op == OP_experts) {
@@ -893,7 +928,7 @@ static void execute(CPU *d, int id) {
             split_experts(d, c, id, nt, layer++);
             step += MERGE - 1;
         } else if (c->paired) {
-            verify_projection(d, c, id, nt);
+            verify_projection(d, c, c + 1, id, nt);
             step++;
         } else if (c->op <= OP_mv_iq2_xxs)
             projection(d, c, id, nt);
@@ -1073,7 +1108,7 @@ static void execute(CPU *d, int id) {
                             const uint32_t *q = c[3 * r].p;
                             input[r] = (CitronAttentionRow){d->a + q[0], (const uint32_t *)(d->a + q[1]), d->a + q[4]};
                         }
-                        if (!citron_hybrid_attention(d->hybrid, layer / rows, input))
+                        if (!citron_hybrid_attention(d->hybrid, layer, input))
                             d->failed_at = c;
                     }
                     step += 3 * rows - 1;

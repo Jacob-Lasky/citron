@@ -18,6 +18,11 @@ typedef struct {
     float *output;
 } CitronAttentionRow;
 
+typedef struct {
+    const float *input, *ids;
+    float *output;
+} CitronExpertRow;
+
 void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *layers);
 void citron_hybrid_close(void *hybrid);
 void citron_hybrid_begin(void *hybrid, int rows, int pos, int count, enum CitronHeadMode head);
@@ -25,6 +30,6 @@ void citron_hybrid_send_projection(void *hybrid, unsigned task, uint32_t weight,
                                    const void *a, const void *b);
 int citron_hybrid_receive_projection(void *hybrid, unsigned task);
 int citron_hybrid_attention(void *hybrid, unsigned layer, const CitronAttentionRow *input);
-void citron_hybrid_send(void *hybrid, unsigned seq, const float *input, const float *ids);
-int citron_hybrid_receive(void *hybrid, unsigned seq, float *output);
+void citron_hybrid_send(void *hybrid, unsigned seq, const CitronExpertRow *rows);
+int citron_hybrid_receive(void *hybrid, unsigned seq, const CitronExpertRow *rows);
 int citron_hybrid_end(void *hybrid);

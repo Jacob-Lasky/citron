@@ -133,7 +133,7 @@ inline float project(device const float *w,uint r,thread const Q8 *q,ushort lane
 
 template<int F, int N>
 inline void gate_q8(device const float *w, device float *a, constant uint *p,
-                    uint t, uint tg, ushort sg, ushort lane, uint expert) {
+                    uint t, uint tg, ushort sg, ushort lane, uint expert, uint slots) {
     uint slot=tg/(64/N);
     Q8 q[2];
     for (ushort k=0;k<2;k++) quantize((device const float4 *)(a+p[2]+t*2048)+(lane+32*k)*8,q[k]);
@@ -141,7 +141,7 @@ inline void gate_q8(device const float *w, device float *a, constant uint *p,
         uint r=((tg%(64/N))*8+sg)*N+j;
         float g=project<F,true>(w+p[0],expert*512+r,q,lane);
         float u=project<F,true>(w+p[1],expert*512+r,q,lane);
-        if (!lane) a[p[3]+(8*t+slot)*512+r]=g*cpu_sigmoid(g)*u;
+        if (!lane) a[p[3]+(slots*t+slot)*512+r]=g*cpu_sigmoid(g)*u;
     }
 }
 
@@ -161,7 +161,7 @@ kernel void q8_moe_gate_iq1_s(MOE_ARGS) {
         a[p[5]+8*t+tid]=ids[tid];
         a[p[6]+8*t+tid]=probs[tid];
     }
-    gate_q8<IQ1S,16>(w,a,p,t,tg,sgi,lane,ids[tg/4]);
+    gate_q8<IQ1S,16>(w,a,p,t,tg,sgi,lane,ids[tg/4],8);
 }
 #else
 template<int F, int N>
@@ -179,16 +179,16 @@ inline void down_q8(device const float *w, device float *a, constant uint *p,
 
 // The hybrid decoder supplies selected IDs and handles the shared branch.
 #define ARGS device const float *w [[buffer(0)]], device float *a [[buffer(1)]], constant uint *p [[buffer(2)]], \
-    uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]
+    uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]
 #define GATE(NAME,F,N) \
 kernel void NAME(ARGS) { \
     if (as_type<uint>(a[0])) return; \
-    gate_q8<F,N>(w,a,p,0,tg,sg,lane,uint(a[p[4]+tg/(64/N)])); \
+    gate_q8<F,N>(w,a,p,tg.y,tg.x,sg,lane,uint(a[p[4]+tg.y*p[5]+tg.x/(64/N)]),p[5]); \
 }
 #define DOWN(NAME,F,N) \
 kernel void NAME(ARGS) { \
     if (as_type<uint>(a[0])) return; \
-    down_q8<F,N>(w,a,p,tg,sg,lane); \
+    down_q8<F,N>(w,a,p,tg.x,sg,lane); \
 }
 GATE(moe_gate_iq1_s,IQ1S,4)
 GATE(moe_gate_iq1_m,IQ1M,2)

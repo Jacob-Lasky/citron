@@ -316,22 +316,33 @@ class MetalGenerationTest < Minitest::Test
     skip unless path && defined?(MetalDevice) && defined?(CPUDevice)
     require_relative '../lib/citron/metal'
     threads = [CPUDevice.performance_cores+2,64].min
-    target = MetalTarget.new(GGUF.new(path),128,16,Sampling.new(temperature:0),cpu_threads:threads,gpu_experts:4)
+    target = MetalTarget.new(GGUF.new(path),128,16,Sampling.new(temperature:0),cpu_threads:threads,gpu_experts:4,mtp:true)
     dev = target.instance_variable_get(:@device)
-    offset = target.instance_variable_get(:@graph).logits*4
     source = MetalGraph.expert_source
     assert_equal 4,dev.metal_experts
     dev.ffn_schedule = 'serial' # Enable per-layer timing with the CPU baseline.
     assert_raises(ArgumentError) { dev.enable_metal_experts(9,source) }
     assert dev.enable_metal_experts(0,source)
     assert_raises(ArgumentError) { dev.metal_experts = 1 }
+    graph = target.instance_variable_get(:@graph)
+    embedding = target.instance_variable_get(:@embedding)
+    forward = lambda do |ids,pos|
+      main,ple = embedding.tokens(ids)
+      dev.write(graph.input*4,main)
+      dev.write(graph.ple*4,ple)
+      ids.size==1 ? dev.run(pos,true) : dev.verify(pos)
+      dev.read(graph.logits*4,ids.size*MetalGraph::VOCAB*4)
+    end
     run = lambda do |counts=nil|
       target.rewind(0,nil)
       [1,118,235].each_with_index.map do |id,i|
         dev.metal_experts = counts[i] if counts
-        target.step(id)
-        dev.read(offset,MetalGraph::VOCAB*4)
+        forward.call([id],i)
       end
+    end
+    verify = lambda do
+      target.rewind(0,nil)
+      forward.call([1,118],0)
     end
     cpu = run.call
     times,receive = dev.ffn_layer_ns
@@ -355,6 +366,11 @@ class MetalGenerationTest < Minitest::Test
     assert receive.zip(times).all? { |wait,total| wait>0 && wait<=total }
     [-1,9].each { |n| assert_raises(ArgumentError) { dev.metal_experts = n } }
     assert hybrid == run.call([8,0,5])
+    both = verify.call
+    [0,1,4,8].each do |count|
+      dev.metal_experts = count
+      assert both == verify.call, "verifier logits changed with #{count} Metal experts"
+    end
     # Stop three times on each kind of request. Only the missing work may be replayed.
     restart = source.sub('ready = request == seq;', <<~METAL)
       ready = request == seq;
@@ -363,18 +379,19 @@ class MetalGenerationTest < Minitest::Test
           ready = 0;
     METAL
     assert dev.enable_metal_experts(4,restart)
+    dev.ffn_schedule = 'helpers' if threads>CPUDevice.performance_cores
     _, warnings = capture_subprocess_io do
       assert hybrid == run.call([1,8,4]), 'restarting Metal changed logits'
+      assert both == verify.call, 'restarting Metal changed verifier logits'
     end
     [81,84,4,121].each do |seq|
-      assert_operator warnings.scan("timed out waiting for request #{seq}, restarting").size, :>=, 9
+      assert_operator warnings.scan("timed out waiting for request #{seq}, restarting").size, :>=, 12
     end
     assert_equal 4,dev.metal_experts
     # Corrupt the startup echo, then drop real replies. A lost reply
     # must fail the forward pass without changing the configured split.
     refute dev.enable_metal_experts(4,source.sub('dst[i] = src[i];','dst[i] = 0;'))
     # Helpers sleeping on the next shared expert must also leave on error.
-    dev.ffn_schedule = 'helpers' if threads>CPUDevice.performance_cores
     {81=>'projection',84=>'attention',4=>'expert',40=>'expert',121=>'projection'}.each do |seq,kind|
       fault = source.sub('flags[32] = seq;', "if (seq != #{seq}) flags[32] = seq;")
       assert dev.enable_metal_experts(4,fault)
