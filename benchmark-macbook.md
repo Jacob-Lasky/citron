@@ -60,7 +60,7 @@ echo 'Write a Ruby method that adds two numbers.' | bin/citron --model "$model" 
 ruby test/metal_test.rb "$model"
 ```
 
-On macOS the CLI and server default to `--decode auto`. The CPU uses one worker per performance core. Use `--cpu-threads N` to change the worker count or `--decode gpu` for full Metal generation. CPU generation needs ARM dot product and BF16 support. Ordinary decoding skips the MTP weights and state. Add `--mtp` to try a single speculative token per step. This costs about 610 MiB extra at 65,536 tokens. For HTTP serving install the `webrick` gem, run `rake chat_ui` and start `bin/citron --model "$model" --listen`. The DFlash2, three-pass adapter and LangFix options in the [README](README.md) require Vulkan.
+On macOS the CLI and server default to `--decode hybrid`. The CPU uses one worker per performance core. Use `--cpu-threads N` to change the worker count or `--decode gpu` for full Metal generation. CPU generation needs ARM dot product and BF16 support. Ordinary decoding skips the MTP weights and state. Add `--mtp` to try a single speculative token per step. This costs about 610 MiB extra at 65,536 tokens. For HTTP serving install the `webrick` gem, run `rake chat_ui` and start `bin/citron --model "$model" --listen`. The DFlash2, three-pass adapter and LangFix options in the [README](README.md) require Vulkan.
 
 The server accepts concurrent clients and processes one generation at a time. Set `prompt_cache_key` or the `X-Conversation-ID` header to identify a conversation across requests. Without a key, Citron matches sessions by prompt prefix. `--cache-sessions` defaults to four, including the active session.
 
@@ -74,13 +74,15 @@ All weights use the CPU decoder's layout, packed in memory at load without chang
 
 ### Automatic expert split
 
-With `--decode auto`, Metal runs attention and the CPU initially handles all eight routed experts per layer. Citron tries each split for 128 target forwards, skipping the first 32 to let the processors adjust to the load. It ranks splits by committed tokens divided by decode time over the remaining 96 forwards, excluding output callbacks. Each MTP verification counts as one forward and commits one or two tokens.
+With `--decode hybrid`, Metal always runs attention. The CLI and server default to `--hybrid-experts auto --hybrid-dense auto`. Either option can be fixed independently. For example, `--hybrid-dense 2` holds the Metal share of dense projection rows at 25% while the decoder searches for the best expert split.
 
-Citron moves one more routed expert to Metal at each step until it has tried two splits beyond the fastest so far or reached eight. It reports each measurement and the winning split on stderr. The server carries the search across requests and sessions and keeps the winner for the lifetime of the model.
+Each automatic share starts at zero and increases by one eighth at a time. Citron tries each setting for 128 target forwards, skipping the first 32 to let the processors adjust to the load. Over the remaining 96 forwards it times the expert phase and the Q4_K recurrent QKV/gate and vocabulary projections separately, including the wait for both processors. It scans two settings past each automatic share's best time or until it reaches eight. The server carries the search across requests and keeps the selections for the lifetime of the model.
 
-Each split also assigns the same fraction of Q4_K recurrent QKV/gate and vocabulary projection rows to Metal. For example, at four GPU experts, Metal computes half the rows. This includes the MTP draft vocabulary projection. The verifier shares weight loads across its two rows. The shared expert, recurrent state update and recurrent output projection stay on the CPU.
+With MTP, one verification counts as one forward. Dense time includes the draft vocabulary projection. For the expert target, Citron fits a quadratic to the fastest measured time and its two immediate neighbors when both exist. It keeps the fractional minimum. A manual `--hybrid-experts` setting also accepts fractions from 0 to 8. Single-row decode rounds to the nearest whole expert.
 
-Auto keeps attention on Metal even at zero routed experts. Use `--decode cpu` for CPU-only decode or `--decode N` with 1–8 for a fixed hybrid split.
+The verifier processes common routed experts together while preserving each row's summation order. To estimate the work, it counts one paired job as 1.5 single jobs, since the pair shares weights and performs two dot products. For each of the nine possible overlap counts it precomputes the combination of whole jobs nearest the target. At `--hybrid-experts 3.7`, Metal gets seven of sixteen singles if the rows have no experts in common, or four of eight pairs if they match completely.
+
+Citron reports measurements and selections on stderr and stops timing after calibration. The shared expert, recurrent state update and recurrent output projection stay on the CPU. Use `--decode cpu` to move attention to the CPU as well.
 
 #### Python decode at 65,024 prompt tokens
 
@@ -351,7 +353,7 @@ The table uses the README's 65,024-token `strata-code.prompt` in a 65,536-token 
 | Metal, integer IQ1_S gate/up only | 59.84 | 57.97 | 116/139 |
 | Metal, integer routed IQ projections | 57.50 | 56.57 | 118/136 |
 
-Use the [Python command above](#beyond-64k) with `--decode 4` for hybrid decode or `--decode gpu` for Metal with integer IQ1_S gate/up. Add `--mtp` for the second column of rates. The all-float and all-integer routed GPU variants were experimental controls. All configurations returned all three codes. The two CPU configurations generated identical tokens. Each GPU configuration matched its own MTP output. Changing GPU arithmetic changed the text.
+Use the [Python command above](#beyond-64k) with `--hybrid-experts 4 --hybrid-dense 4` for hybrid decode or `--decode gpu` for Metal with integer IQ1_S gate/up. Add `--mtp` for the second column of rates. The all-float and all-integer routed GPU variants were experimental controls. All configurations returned all three codes. The two CPU configurations generated identical tokens. Each GPU configuration matched its own MTP output. Changing GPU arithmetic changed the text.
 
 The Metal-only path uses the hybrid decoder's Q8_K activation packing, integer products and ordered block accumulation. Metal handles routing, the shared expert and the merge. Prefill retains its existing kernels, including one- and two-token tails. On a replay of the same 32 input tokens from the float continuation, the GPU timestamp medians below include the concurrent shared branch. Each operation ran in its own encoder for this measurement. Free generation used the usual single encoder per graph.
 
@@ -452,7 +454,7 @@ The current diagnostic compares SDOT against the head-pair FP32 reference. Run `
 
 #### Parallel pool selection and value prefetch
 
-With `--decode 4`, eight CPU workers and MTP off, the following comparison used the 65,024-token Python prompt and a shorter version containing its first 4,015 and last 81 tokens. Each pair started from the same prefill checkpoint. A diagnostic build alternated the kernels from `60e8d9c` and the updated kernels, reversing the order in successive pairs. All six pairs at each length produced identical 256-token continuations and bit-identical final vocabulary logits.
+With `--hybrid-experts 4 --hybrid-dense 4`, eight CPU workers and MTP off, the following comparison used the 65,024-token Python prompt and a shorter version containing its first 4,015 and last 81 tokens. Each pair started from the same prefill checkpoint. A diagnostic build alternated the kernels from `60e8d9c` and the updated kernels, reversing the order in successive pairs. All six pairs at each length produced identical 256-token continuations and bit-identical final vocabulary logits.
 
 Each cell shows the old and new means in ms/token over the 255 steps after the first token. The rate uses total elapsed time with tracing enabled.
 

@@ -174,7 +174,7 @@ void citron_metal_memory(VALUE self, void **weights, size_t *weight_bytes, void 
     id<MTLComputePipelineState> quantize, qk, softmax, attend, reduce;
     id<MTLComputePipelineState> gate[40], down[40];
     CitronExpertLayer layer[40];
-    int count, rows, pos, head;
+    int count, dense, rows, pos, head;
 }
 @end
 @implementation CitronHybrid
@@ -240,7 +240,7 @@ static void encode_projection(CitronHybrid *h, id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:h->scratch offset:INPUT * 4 atIndex:1];
     [enc setBuffer:h->arena offset:0 atIndex:2];
     // One SIMD group per four output rows.
-    int panels = rows / 8 * h->count / 4;
+    int panels = rows / 8 * h->dense / 4;
     [enc dispatchThreads:MTLSizeMake(panels * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     signal_output(h, enc, seq);
 }
@@ -263,7 +263,7 @@ static void encode_hybrid(CitronHybrid *h, unsigned resume) {
         if (!probe && seq != resume) {
             if (h->layer[l].kv_offset)
                 encode_attention(h, enc, l);
-            else if (h->count && h->layer[l].qkv)
+            else if (h->dense && h->layer[l].qkv)
                 encode_projection(h, enc, LAYER_SEQ + l, CITRON_QKV_ROWS);
         }
         if (!h->count)
@@ -272,8 +272,8 @@ static void encode_hybrid(CitronHybrid *h, unsigned resume) {
         if (!probe) {
             const CitronExpertLayer *p = h->layer + l;
             uint32_t ids = INPUT + rows * 2048;
-            uint32_t g[] = {p->gate_offset, p->up_offset, INPUT, MID, ids, h->count};
-            uint32_t d[] = {p->down_offset, MID, OUT, ids};
+            uint32_t g[] = {p->gate_offset, p->up_offset, INPUT, MID, ids, h->count, rows};
+            uint32_t d[] = {p->down_offset, MID, OUT, ids, h->count, rows};
             unsigned gates = !strcmp(p->gate, "moe_gate_iq1_s") ? 16 : 32;
             unsigned downs = !strcmp(p->down, "moe_down_iq2_xxs") ? 8 : 64;
             [enc setBuffer:h->weights offset:0 atIndex:0];
@@ -305,6 +305,8 @@ void citron_hybrid_send(void *hybrid, unsigned seq, const CitronExpertRow *input
     for (int r = 0; r < rows; r++) {
         memcpy(mail + MAIL_INPUT + r * 2048, input[r].input, 2048 * 4);
         memcpy(ids + r * h->count, input[r].ids, h->count * 4);
+        for (int j = 0; j < input[r].skip; j++)
+            ids[r * h->count + j] = -1;
     }
     atomic_store((atomic_uint *)mail, seq);
 }
@@ -342,8 +344,11 @@ int citron_hybrid_receive(void *hybrid, unsigned seq, const CitronExpertRow *inp
         return 0;
     const float *mail = h->mailbox.contents;
     int rows = h->rows ? h->rows : 1;
-    for (int r = 0; r < rows; r++)
-        memcpy(input[r].output, mail + MAIL_OUTPUT + r * h->count * 2048, h->count * 2048 * 4);
+    for (int r = 0; r < rows; r++) {
+        int skip = input[r].skip;
+        memcpy(input[r].output + skip * 2048, mail + MAIL_OUTPUT + (r * h->count + skip) * 2048,
+               (h->count - skip) * 2048 * 4);
+    }
     return 1;
 }
 
@@ -384,12 +389,13 @@ int citron_hybrid_attention(void *hybrid, unsigned layer, const CitronAttentionR
     return 1;
 }
 
-void citron_hybrid_begin(void *hybrid, int rows, int pos, int count, enum CitronHeadMode head) {
+void citron_hybrid_begin(void *hybrid, int rows, int pos, int count, int dense, enum CitronHeadMode head) {
     @autoreleasepool {
         CitronHybrid *h = (__bridge CitronHybrid *)hybrid;
         h->rows = rows;
         h->pos = pos;
         h->count = count;
+        h->dense = dense;
         h->head = head != CITRON_SKIP_HEAD;
         memset(h->mailbox.contents, 0, MAIL_INPUT * sizeof(float));
         encode_hybrid(h, head == CITRON_HEAD_ONLY ? HEAD_SEQ : 0);
@@ -461,12 +467,12 @@ void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *lay
         }
         // Exercise both directions and mailbox reuse before trusting this compiler/device.
         float x[2048], y[2048], id = 0;
-        citron_hybrid_begin((__bridge void *)h, 0, 0, 1, CITRON_SKIP_HEAD);
+        citron_hybrid_begin((__bridge void *)h, 0, 0, 1, 0, CITRON_SKIP_HEAD);
         int valid = 1;
         for (unsigned seq = 1; seq <= 3; seq++) {
             for (int i = 0; i < 2048; i++)
                 x[i] = seq * 2048 + i;
-            CitronExpertRow row = {x, &id, y};
+            CitronExpertRow row = {x, &id, y, 0};
             citron_hybrid_send((__bridge void *)h, seq, &row);
             if (!citron_hybrid_receive((__bridge void *)h, seq, &row) || memcmp(x, y, sizeof(x))) {
                 valid = 0;

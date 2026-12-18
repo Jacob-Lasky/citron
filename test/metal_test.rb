@@ -367,10 +367,25 @@ class MetalGenerationTest < Minitest::Test
     [-1,9].each { |n| assert_raises(ArgumentError) { dev.metal_experts = n } }
     assert hybrid == run.call([8,0,5])
     both = verify.call
-    [0,1,4,8].each do |count|
+    assert hybrid.first(2).join == both, 'paired experts changed single-row logits'
+    (0..8).each do |count|
       dev.metal_experts = count
       assert both == verify.call, "verifier logits changed with #{count} Metal experts"
     end
+    # Exercise both extremes and fractional targets with different overlap counts.
+    [0,2,8].each do |dense|
+      ((0..16).map { |n| n/2.0 } + [0.1,1.25,3.7,7.9]).each do |n|
+        dev.configure_split(n,dense,true)
+        assert_equal n,dev.metal_experts
+        assert both == verify.call, "verifier logits changed with #{n}/8 experts and #{dense}/8 dense"
+        assert dev.split_times.all?(&:positive?)
+      end
+    end
+    [-0.5,Float::NAN,Float::INFINITY,8.5].each { |n| assert_raises(ArgumentError) { dev.configure_split(n,0,false) } }
+    [-1,1.5,9].each { |n| assert_raises(ArgumentError) { dev.configure_split(0,n,false) } }
+    dev.configure_split(3.5,2,false)
+    assert both == verify.call
+    assert hybrid == run.call
     # Stop three times on each kind of request. Only the missing work may be replayed.
     restart = source.sub('ready = request == seq;', <<~METAL)
       ready = request == seq;

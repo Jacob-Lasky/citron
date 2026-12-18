@@ -55,6 +55,10 @@ typedef struct {
     uint16_t pool_counts[2048 + 128];
     int pool_max;
 } Worker;
+typedef struct {
+    int cpu_pairs, gpu[2];
+} ExpertPlacement;
+
 struct CPU {
     float *w, *a;
     size_t bytes, arena;
@@ -85,7 +89,13 @@ struct CPU {
     enum { LIVE, EMPTY, PACK, SCAN, STREAM, FLAT_DENSE, FLAT_IQ, TILED_IQ, HOT_IQ } probe;
     uint64_t elapsed[OP_COUNT], waited[OP_COUNT];
     void *hybrid;
-    int metal_experts, offload;
+    double metal_experts;
+    int metal_dense, verifier_slots, gpu_count, offload;
+    int tuning;
+    uint64_t dense_ns;
+    ExpertPlacement placement[9];
+    const ExpertPlacement *current;
+    int expert_slot[2][8]; // Routing rank to execution slot during hybrid verification.
     _Atomic(const Command *) failed_at;
     int shared_memory; // Weights and arena belong to a Metal device.
     uint32_t *pool_scratch; // Candidate scores for pool selection.
@@ -371,7 +381,7 @@ static void routed_projection(CPU *d, const Command *c, int first, int last, con
 // the same Q8_K blocks it uses locally, including both rows for verification.
 static int cpu_projection_rows(const CPU *d, const Command *c) {
     int rows = c->p[4];
-    return c->projection ? rows - rows / 8 * d->metal_experts : rows;
+    return c->projection ? rows - rows / 8 * d->metal_dense : rows;
 }
 
 static void send_projection(CPU *d, const Command *c, int rows, const block_q8_K *a, const block_q8_K *b) {
@@ -543,6 +553,115 @@ static int split_candidate(const Command *c) {
     return cursor == merge[3];
 }
 
+// Align common experts before publishing the IDs. The merge still
+// consumes the probabilities and results in each token's routing order.
+static void align_experts(CPU *d, const Command *c) {
+    float *ids[2] = {d->a + c->p[1], d->a + c[MERGE + 1].p[1]};
+    int pairs = 0;
+    memset(d->expert_slot, -1, sizeof(d->expert_slot));
+    for (int i = 0; i < 8; i++)
+        for (int j = 0; j < 8; j++)
+            if (ids[0][i] == ids[1][j] && d->expert_slot[1][j] < 0) {
+                d->expert_slot[0][i] = d->expert_slot[1][j] = pairs++;
+                break;
+            }
+    // Put matches at both ends, leaving unpaired work contiguous.
+    d->current = &d->placement[pairs];
+    int cpu_pairs = d->current->cpu_pairs;
+    for (int r = 0; r < 2; r++) {
+        float ordered[8];
+        int next = cpu_pairs;
+        for (int j = 0; j < 8; j++) {
+            int slot = d->expert_slot[r][j];
+            if (slot < 0)
+                slot = next++;
+            else if (slot >= cpu_pairs)
+                slot += 8 - pairs;
+            d->expert_slot[r][j] = slot;
+            ordered[slot] = ids[r][j];
+        }
+        memcpy(ids[r], ordered, sizeof(ordered));
+    }
+}
+
+static inline float32x4x2_t transpose_pair(float32x2x4_t v) {
+    return vuzpq_f32(vcombine_f32(v.val[0], v.val[1]), vcombine_f32(v.val[2], v.val[3]));
+}
+
+#define VERIFY_IQ(name)                                                                                                \
+    static void name##_rows(int n, const block_##name *w, const block_##name *up, const block_q8_K *x,                 \
+                           const block_q8_K *y, float *a, float *b, const int8x8_t *table) {                           \
+        for (int i = 0; i < n; i += 4) {                                                                               \
+            float32x2x4_t gate, value;                                                                                 \
+            for (int j = 0; j < 4; j++) {                                                                              \
+                float32x2_t sum = {0}, u = {0};                                                                        \
+                for (int k = 0; k < (up ? 8 : 2); k++) {                                                               \
+                    sum = name##_verify(w++, x + k, y + k, sum, table);                                                \
+                    if (up)                                                                                            \
+                        u = name##_verify(up++, x + k, y + k, u, table);                                               \
+                }                                                                                                      \
+                gate.val[j] = sum;                                                                                     \
+                value.val[j] = u;                                                                                      \
+            }                                                                                                          \
+            float32x4x2_t g = transpose_pair(gate);                                                                    \
+            if (up) {                                                                                                  \
+                float32x4x2_t u = transpose_pair(value);                                                               \
+                for (int r = 0; r < 2; r++)                                                                            \
+                    g.val[r] = g.val[r] * sigmoid4(g.val[r]) * u.val[r];                                               \
+            }                                                                                                          \
+            vst1q_f32(a + i, g.val[0]);                                                                                \
+            vst1q_f32(b + i, g.val[1]);                                                                                \
+        }                                                                                                              \
+    }
+VERIFY_IQ(iq1_s)
+VERIFY_IQ(iq1_m)
+VERIFY_IQ(iq2_xxs)
+VERIFY_IQ(iq2_xs)
+#undef VERIFY_IQ
+
+static void verify_routed(CPU *d, const Command *c, int id, int nt) {
+    const Command *other = c + MERGE + 1;
+    int rows = c->p[4], pairs = d->current->cpu_pairs;
+    const char *up = rows == 512 ? (const char *)(d->w + c[1].p[0]) : NULL;
+    for (int t = 0; t < 2; t++) {
+        int groups = (8 - d->current->gpu[t] - pairs) * rows / 4;
+        if (groups) {
+            int first = pairs * rows + 4 * (groups * id / nt);
+            int last = pairs * rows + 4 * (groups * (id + 1) / nt);
+            routed_projection(d, t ? other : c, first, last, up);
+        }
+    }
+    if (!pairs)
+        return;
+    block_q8_K x[8], y[8];
+    if (up) {
+        pack_k(d->a + c->p[1], x, 8);
+        pack_k(d->a + other->p[1], y, 8);
+    }
+    int groups = pairs * rows / 4;
+    int last = 4 * (groups * (id + 1) / nt);
+    for (int r = 4 * (groups * id / nt); r < last;) {
+        int slot = r / rows, n = last - r < rows - r % rows ? last - r : rows - r % rows;
+        int expert = d->a[c->p[6] + slot];
+        if (!up) {
+            pack_k(d->a + c->p[1] + slot * 512, x, 2);
+            pack_k(d->a + other->p[1] + slot * 512, y, 2);
+        }
+        size_t offset = (expert * rows + r % rows) * c->stride;
+        const void *w = (const char *)(d->w + c->p[0]) + offset;
+        const void *u = up ? up + offset : NULL;
+        float *a = d->a + c->p[2] + r, *b = d->a + other->p[2] + r;
+        switch (c->op) {
+        case OP_mv_iq1_s: iq1_s_rows(n, w, u, x, y, a, b, iq1); break;
+        case OP_mv_iq1_m: iq1_m_rows(n, w, u, x, y, a, b, iq1); break;
+        case OP_mv_iq2_xxs: iq2_xxs_rows(n, w, u, x, y, a, b, iq2); break;
+        case OP_mv_iq2_xs: iq2_xs_rows(n, w, NULL, x, y, a, b, iq2); break;
+        default: break;
+        }
+        r += n;
+    }
+}
+
 static void branch_input(CPU *d, const Command *gate, int id, int nt, int tail) {
     // split_candidate checked the input, IDs and shape for both projections.
     if (!d->probe && gate->op == gate[1].op &&
@@ -638,7 +757,7 @@ static int shared_gate_rows(const CPU *d, const Command *gate, int nt) {
 
 static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned layer) {
     int helpers = d->schedule == HELPERS;
-    int gpu = d->offload ? d->metal_experts : 0;
+    int gpu = d->offload ? d->gpu_count : 0;
     int rows = 1 + (d->offload && d->active == d->verify);
     CitronExpertRow metal[2];
     int routed = helpers || d->offload ? nt : nt - 1;
@@ -674,7 +793,13 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
                     route(d->a + row->p[0], d->a + row->p[1], d->a + row->p[2]);
                 if (gpu)
                     metal[r] = (CitronExpertRow){d->a + row[ROUTED_GATE].p[1], d->a + row->p[1] + 8 - gpu,
-                                                d->a + row[ROUTED_DOWN].p[2] + (8 - gpu) * 2048};
+                                                d->a + row[ROUTED_DOWN].p[2] + (8 - gpu) * 2048, 0};
+            }
+            if (rows == 2) {
+                align_experts(d, c);
+                if (gpu)
+                    for (int r = 0; r < 2; r++)
+                        metal[r].skip = gpu - d->current->gpu[r];
             }
             atomic_store_explicit(&d->routed, base + 1 + helpers, memory_order_release);
             if (gpu)
@@ -686,8 +811,10 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
             shared_input(d, c, id, nt);
         if (id)
             wait_routed(d, base + 1 + helpers);
-        for (int r = 0; r < rows; r++)
-            branch_input(d, c + r * (MERGE + 1) + ROUTED_GATE, id, routed, tail);
+        if (rows == 2)
+            verify_routed(d, c + ROUTED_GATE, id, routed);
+        else
+            branch_input(d, c + ROUTED_GATE, id, routed, tail);
     }
     // Only the CPU-only, eight-worker helper schedule gives each routed
     // worker a whole expert from gate through down.
@@ -699,8 +826,10 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
     if (d->offload) {
         // The last routed slots belong to Metal.
         int groups = (8 - gpu) * 512;
-        for (int r = 0; r < rows; r++)
-            routed_projection(d, c + r * (MERGE + 1) + ROUTED_DOWN, 4 * (groups * id / routed),
+        if (rows == 2)
+            verify_routed(d, c + ROUTED_DOWN, id, routed);
+        else
+            routed_projection(d, c + ROUTED_DOWN, 4 * (groups * id / routed),
                               4 * (groups * (id + 1) / routed), NULL);
         if (!helpers)
             shared_output(d, c, id, nt);
@@ -888,7 +1017,12 @@ static void execute(CPU *d, int id) {
     // Charge late worker wakeup to dispatch instead of the first kernel.
     if (d->trace && d->active == d->cmd && d->end == d->total)
         barrier(d, id, nt, &target);
-    int measure = d->measure && !id && !d->trace;
+    int tuning = d->tuning && !id && !d->trace;
+    int measure = (d->measure || tuning) && !id && !d->trace;
+    // An MTP round starts with the draft head. Include that projection
+    // in the same measurement as the following two-row verification.
+    if (tuning && d->active != d->verify)
+        d->dense_ns = 0;
     unsigned measured = 0;
     if (measure)
         d->ffn_ns = 0;
@@ -909,6 +1043,7 @@ static void execute(CPU *d, int id) {
             step += MERGE - 1;
             continue;
         }
+        uint64_t projection_start = tuning && c->projection ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
         if (measure && c->op == OP_route)
             begin = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         if (measure && begin && c->op == OP_experts) {
@@ -983,10 +1118,15 @@ static void execute(CPU *d, int id) {
                 break;
             case OP_experts: {
                 float gate = sigmoid(*A(3));
+                const float *out[8];
+                for (int j = 0; j < 8; j++) {
+                    int slot = d->offload && d->active == d->verify ? d->expert_slot[c->second][j] : j;
+                    out[j] = A(0) + 2048 * slot;
+                }
                 VECTORS(i, 2048) {
                     float32x4_t sum = {0};
                     for (int j = 0; j < 8; j++)
-                        sum = vfmaq_n_f32(sum, vld1q_f32(A(0) + 2048 * j + i), A(1)[j]);
+                        sum = vfmaq_n_f32(sum, vld1q_f32(out[j] + i), A(1)[j]);
                     vst1q_f32(A(2) + i, vfmaq_n_f32(sum, vld1q_f32(A(2) + i), gate));
                 }
                 break;
@@ -1153,6 +1293,8 @@ static void execute(CPU *d, int id) {
         uint64_t t2 = (trace || profile) ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
         if (nt > 1)
             barrier(d, id, nt, &target);
+        if (projection_start)
+            d->dense_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - projection_start;
         // Stop together at the failing operation's barrier, even if a
         // worker is still leaving the preceding barrier when it fails.
         if (d->hybrid && (c->split || c->op == OP_qk || c->projection) && d->failed_at == c)
@@ -1202,9 +1344,10 @@ static void *forward(void *arg) {
     d->offload = d->hybrid && (d->active == d->cmd || verify) && !d->probe;
     d->failed_at = NULL;
     // Verification pairs the final two commands. Drafts only share the head.
-    int head = d->metal_experts && !d->probe && d->active[d->end - 1 - verify].projection == CITRON_HEAD;
+    int head = d->metal_dense && !d->probe && d->active[d->end - 1 - verify].projection == CITRON_HEAD;
+    d->gpu_count = verify ? d->verifier_slots : (int)(d->metal_experts + 0.5);
     if (d->offload || head)
-        citron_hybrid_begin(d->hybrid, 1 + verify, d->pos, d->metal_experts,
+        citron_hybrid_begin(d->hybrid, 1 + verify, d->pos, d->gpu_count, d->metal_dense,
                             !head ? CITRON_SKIP_HEAD : d->offload ? CITRON_WITH_HEAD : CITRON_HEAD_ONLY);
     for (int i = 0; i < 32; i++) {
         float freq = powf(1e7f, -i / 32.f);
@@ -1340,7 +1483,7 @@ static VALUE ffn_layer_ns_cpu(VALUE self) {
     VALUE times = rb_ary_new_capa(40), receive = rb_ary_new_capa(40);
     for (int i = 0; i < 40; i++) {
         rb_ary_push(times, ULL2NUM(d->ffn_layer_ns[i]));
-        rb_ary_push(receive, ULL2NUM(d->offload && d->metal_experts ? d->ffn_receive_ns[i] : 0));
+        rb_ary_push(receive, ULL2NUM(d->offload && d->gpu_count ? d->ffn_receive_ns[i] : 0));
     }
     return rb_ary_new_from_args(2, times, receive);
 }
@@ -1503,7 +1646,44 @@ static VALUE attach_cpu(VALUE klass, VALUE metal, VALUE cap, VALUE threads, VALU
     return self;
 }
 
-static VALUE metal_experts_cpu(VALUE self) { return INT2NUM(device(self)->metal_experts); }
+// A paired evaluation reuses the weights but still has two dot products.
+// Estimate its cost at 1.5 singles. In half units a pair costs 3 and a
+// single costs 2. Break ties by proximity to the target evaluation count.
+static ExpertPlacement nearest_placement(double share, int pairs) {
+    int singles = 2 * (8 - pairs);
+    double target = share * (3 * pairs + 2 * singles) / 8;
+    double best = INFINITY, tie = INFINITY;
+    ExpertPlacement result = {0};
+    for (int p = 0; p <= pairs; p++) {
+        for (int s = 0; s <= singles; s++) {
+            double error = fabs(3 * p + 2 * s - target);
+            double distance = fabs(2 * p + s - 2 * share);
+            if (error < best || (error == best && distance < tie)) {
+                best = error;
+                tie = distance;
+                result = (ExpertPlacement){pairs - p, {p + s / 2, p + (s + 1) / 2}};
+            }
+        }
+    }
+    return result;
+}
+
+// Metal encodes all layers before routing. Reserve enough slots for the
+// largest assignment and skip unused leading slots when publishing IDs.
+static void set_split(CPU *d, double experts, int dense, int tuning) {
+    d->metal_experts = experts;
+    d->metal_dense = dense;
+    d->tuning = tuning;
+    d->dense_ns = 0;
+    d->verifier_slots = 0;
+    for (int i = 0; i <= 8; i++) {
+        d->placement[i] = nearest_placement(experts, i);
+        if (d->placement[i].gpu[1] > d->verifier_slots)
+            d->verifier_slots = d->placement[i].gpu[1];
+    }
+}
+
+static VALUE metal_experts_cpu(VALUE self) { return DBL2NUM(device(self)->metal_experts); }
 
 // Change the next forward's split without rebuilding the Metal pipelines.
 static VALUE set_metal_experts_cpu(VALUE self, VALUE count) {
@@ -1511,8 +1691,22 @@ static VALUE set_metal_experts_cpu(VALUE self, VALUE count) {
     CPU *d = device(self);
     if (!d->hybrid || n < 0 || n > 8)
         rb_raise(rb_eArgError, "expected an active hybrid decoder and 0..8 Metal experts");
-    d->metal_experts = n;
+    set_split(d, n, n, 0);
     return count;
+}
+
+static VALUE configure_split(VALUE self, VALUE experts, VALUE dense, VALUE tuning) {
+    CPU *d = device(self);
+    double n = NUM2DBL(experts);
+    int panels = NUM2INT(dense);
+    check(d->hybrid && n >= 0 && n <= 8 && panels >= 0 && panels <= 8 && panels == NUM2DBL(dense));
+    set_split(d, n, panels, RTEST(tuning));
+    return Qnil;
+}
+
+static VALUE split_times(VALUE self) {
+    CPU *d = device(self);
+    return rb_ary_new_from_args(2, ULL2NUM(d->ffn_ns), ULL2NUM(d->dense_ns));
 }
 
 static VALUE enable_metal_experts(VALUE self, VALUE count, VALUE source) {
@@ -1522,7 +1716,7 @@ static VALUE enable_metal_experts(VALUE self, VALUE count, VALUE source) {
         rb_raise(rb_eArgError, "expected 0..8 Metal experts");
     citron_hybrid_close(d->hybrid);
     d->hybrid = NULL;
-    d->metal_experts = 0;
+    set_split(d, 0, 0, 0);
     if (!n)
         return Qtrue;
     if (!d->shared_memory || d->nt < 2 || d->split_layers != 40)
@@ -1560,7 +1754,7 @@ static VALUE enable_metal_experts(VALUE self, VALUE count, VALUE source) {
     d->hybrid = citron_hybrid_open(rb_ivar_get(self, rb_intern("@metal")), source, layers);
     if (!d->hybrid)
         return Qfalse;
-    d->metal_experts = n;
+    set_split(d, n, n, 0);
     return Qtrue;
 }
 
@@ -1881,6 +2075,8 @@ void citron_init_cpu(VALUE citron) {
     rb_define_method(klass, "ffn_ns", ffn_ns_cpu, 0);
     rb_define_method(klass, "ffn_layer_ns", ffn_layer_ns_cpu, 0);
     rb_define_method(klass, "enable_metal_experts", enable_metal_experts, 2);
+    rb_define_method(klass, "configure_split", configure_split, 3);
+    rb_define_method(klass, "split_times", split_times, 0);
     rb_define_method(klass, "metal_experts", metal_experts_cpu, 0);
     rb_define_method(klass, "metal_experts=", set_metal_experts_cpu, 1);
     rb_define_method(klass, "ffn_schedule=", schedule_cpu, 1);

@@ -7,7 +7,7 @@ require_relative '../lib/citron/sampling'
 model = nil
 limit = nil
 metal = Citron::METAL
-decode = 'auto'
+decode = 'hybrid'
 context_size = metal ? 65_536 : 262_144
 gpu_index = nil
 listen = false
@@ -41,9 +41,18 @@ parser = OptionParser.new do |opts|
   if metal
     opts.separator ''
     opts.separator 'Decode options'
-    opts.on('--decode MODE', 'auto (default), cpu, gpu or 1..8 routed experts on Metal') do |mode|
-      raise OptionParser::InvalidArgument, 'expected auto, cpu, gpu or 1..8' unless /\A(auto|cpu|gpu|[1-8])\z/.match?(mode)
+    opts.on('--decode MODE', 'hybrid (default), cpu or gpu') do |mode|
+      raise OptionParser::InvalidArgument, 'expected hybrid, cpu or gpu' unless %w[hybrid cpu gpu].include?(mode)
       decode = mode
+    end
+    opts.on('--hybrid-experts N', 'Metal expert work in eighths, 0..8 (fractional) or auto (default)') do |v|
+      n = v=='auto' ? :auto : Float(v,exception:false)
+      raise OptionParser::InvalidArgument, 'expected auto or a number in 0..8' unless n==:auto || n&.between?(0,8)
+      request_defaults[:gpu_experts] = n
+    end
+    opts.on('--hybrid-dense N', 'Metal dense projections in eighths, 0..8 (integer) or auto (default)') do |v|
+      raise OptionParser::InvalidArgument, 'expected auto or an integer in 0..8' unless /\A(auto|[0-8])\z/.match?(v)
+      request_defaults[:gpu_dense] = v=='auto' ? :auto : v.to_i
     end
     opts.on('--cpu-threads N', Integer, 'CPU workers for CPU or hybrid decode (default one per performance core)') do |v|
       raise OptionParser::InvalidArgument, 'expected 1..64 CPU threads' unless v.between?(1,64)
@@ -108,6 +117,9 @@ abort "missing required option: --model PATH\n#{parser}" unless model
 abort parser.to_s unless ARGV.empty?
 abort '--max-output-tokens must be positive' if limit && !limit.positive?
 abort '--context-size must be positive' unless context_size.positive?
+if decode!='hybrid' && (request_defaults.key?(:gpu_experts) || request_defaults.key?(:gpu_dense))
+  abort '--hybrid-experts and --hybrid-dense require --decode hybrid'
+end
 case decode
 when 'gpu'
   abort '--cpu-threads cannot be combined with --decode gpu' if request_defaults[:cpu_threads]
@@ -115,9 +127,14 @@ when 'gpu'
 when 'cpu'
   request_defaults[:cpu_threads] ||= :auto
   request_defaults[:gpu_experts] = 0
-when '1'..'8'
-  abort 'a fixed hybrid split requires at least 2 CPU threads' if request_defaults[:cpu_threads]==1
-  request_defaults[:gpu_experts] = decode.to_i
+when 'hybrid'
+  if metal
+    request_defaults[:gpu_experts] ||= :auto
+    request_defaults[:gpu_dense] ||= :auto
+    if request_defaults[:cpu_threads]==1 && (request_defaults[:gpu_experts]!=:auto || request_defaults[:gpu_dense]!=:auto)
+      abort 'a fixed hybrid split requires at least 2 CPU threads'
+    end
+  end
 end
 
 begin

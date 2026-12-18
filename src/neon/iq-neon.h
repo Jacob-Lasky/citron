@@ -31,26 +31,30 @@ static inline int32x4_t signed_dot(const uint64_t *grid, const int8x8_t *signs, 
     return vdotq_s32(vdupq_n_s32(0), vmulq_s8(q, sign), vld1q_s8(x));
 }
 
+static inline int32x4_t iq2_xs_partial(const block_iq2_xs *w, const block_q8_K *x, const int8x8_t *table, int t,
+                                       int32x4_t sum, uint8x8_t sc) {
+    int32x4_t dots[4];
+    int16x8_t sub = widen8(1 + 2 * sc);
+    int32x4_t scale = widen4(t % 2 ? vget_high_s16(sub) : vget_low_s16(sub));
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 2; i++) {
+        int g = 2 * t + i;
+        uint64_t v = load64(w->qs + 4 * g);
+        dots[i * 2] = signed_dot(iq2xs_grid, table, v & 511, (v >> 16) & 511, (v >> 9) & 127, (v >> 25) & 127,
+                                 x->qs + 32 * g);
+        dots[i * 2 + 1] = signed_dot(iq2xs_grid, table, (v >> 32) & 511, (v >> 48) & 511, (v >> 41) & 127, v >> 57,
+                                     x->qs + 32 * g + 16);
+    }
+    return vmlaq_s32(sum, iq_reduce4(dots), scale);
+}
+
 static inline float iq2_xs_block(const block_iq2_xs *w, const block_q8_K *x, float acc, const int8x8_t *table) {
     int32x4_t sum = vdupq_n_s32(0);
     uint8x8_t sc = vld1_u8(w->scales);
     uint8x8x2_t zip = vzip_u8(sc & 15, sc >> 4);
 #pragma clang loop unroll_count(2)
-    for (int t = 0; t < 4; t++) {
-        int32x4_t dots[4];
-        int16x8_t sub = widen8(1 + 2 * zip.val[t / 2]);
-        int32x4_t scale = widen4(t % 2 ? vget_high_s16(sub) : vget_low_s16(sub));
-#pragma clang loop unroll(full)
-        for (int i = 0; i < 2; i++) {
-            int g = 2 * t + i;
-            uint64_t v = load64(w->qs + 4 * g);
-            dots[i * 2] = signed_dot(iq2xs_grid, table, v & 511, (v >> 16) & 511, (v >> 9) & 127, (v >> 25) & 127,
-                                     x->qs + 32 * g);
-            dots[i * 2 + 1] = signed_dot(iq2xs_grid, table, (v >> 32) & 511, (v >> 48) & 511, (v >> 41) & 127, v >> 57,
-                                         x->qs + 32 * g + 16);
-        }
-        sum = vmlaq_s32(sum, iq_reduce4(dots), scale);
-    }
+    for (int t = 0; t < 4; t++)
+        sum = iq2_xs_partial(w, x, table, t, sum, zip.val[t / 2]);
     return fmaf(half_value(w->d) * x->d, vaddvq_s32(sum) * 0.125f, acc);
 }
 
@@ -296,3 +300,61 @@ static inline float32x2_t iq1_m_pair(const block_iq1_m *g, const block_iq1_m *u,
 IQ_MATVEC(iq1_s)
 IQ_MATVEC(iq1_m)
 #undef IQ_MATVEC
+
+// Two verifier inputs against the same block. Keep the partial sums
+// adjacent so the inlined grid lookups feed both sets of dot products.
+static inline float32x2_t iq1_s_verify(const block_iq1_s *w, const block_q8_K *x, const block_q8_K *y,
+                                        float32x2_t acc, const int8x8_t *table) {
+    int16x8_t scale;
+    int32x4_t a = iq1_s_bias(w, x, &scale), b = iq1_s_bias(w, y, &scale);
+#pragma clang loop unroll_count(1)
+    for (int t = 0; t < 2; t++) {
+        a = iq1_s_partial(w, x, table, t, a, scale);
+        b = iq1_s_partial(w, y, table, t, b, scale);
+    }
+    acc[0] = fmaf(half_value(w->d) * x->d, vaddvq_s32(a) * 0.125f, acc[0]);
+    acc[1] = fmaf(half_value(w->d) * y->d, vaddvq_s32(b) * 0.125f, acc[1]);
+    return acc;
+}
+
+static inline float32x2_t iq1_m_verify(const block_iq1_m *w, const block_q8_K *x, const block_q8_K *y,
+                                        float32x2_t acc, const int8x8_t *table) {
+    uint64_t header = load64(w);
+    int32x4_t a = {0}, b = {0};
+#pragma clang loop unroll_count(1)
+    for (int t = 0; t < 4; t++) {
+        a = iq1_m_partial(w, x, table, t, a, header);
+        b = iq1_m_partial(w, y, table, t, b, header);
+    }
+    acc[0] = fmaf(half_value((uint16_t)header) * x->d, vaddvq_s32(a) * 0.125f, acc[0]);
+    acc[1] = fmaf(half_value((uint16_t)header) * y->d, vaddvq_s32(b) * 0.125f, acc[1]);
+    return acc;
+}
+
+static inline float32x2_t iq2_xxs_verify(const block_iq2_xxs *w, const block_q8_K *x, const block_q8_K *y,
+                                        float32x2_t acc, const int8x8_t *table) {
+    int32x4_t a = {0}, b = {0};
+#pragma clang loop unroll_count(1)
+    for (int t = 0; t < 8; t += 4) {
+        a = iq2_xxs_partial(w, x, table, t, a);
+        b = iq2_xxs_partial(w, y, table, t, b);
+    }
+    acc[0] = fmaf(half_value(w->d) * x->d, vaddvq_s32(a) * 0.125f, acc[0]);
+    acc[1] = fmaf(half_value(w->d) * y->d, vaddvq_s32(b) * 0.125f, acc[1]);
+    return acc;
+}
+
+static inline float32x2_t iq2_xs_verify(const block_iq2_xs *w, const block_q8_K *x, const block_q8_K *y,
+                                        float32x2_t acc, const int8x8_t *table) {
+    uint8x8_t sc = vld1_u8(w->scales);
+    uint8x8x2_t zip = vzip_u8(sc & 15, sc >> 4);
+    int32x4_t a = {0}, b = {0};
+#pragma clang loop unroll_count(1)
+    for (int t = 0; t < 4; t++) {
+        a = iq2_xs_partial(w, x, table, t, a, zip.val[t / 2]);
+        b = iq2_xs_partial(w, y, table, t, b, zip.val[t / 2]);
+    }
+    acc[0] = fmaf(half_value(w->d) * x->d, vaddvq_s32(a) * 0.125f, acc[0]);
+    acc[1] = fmaf(half_value(w->d) * y->d, vaddvq_s32(b) * 0.125f, acc[1]);
+    return acc;
+}
