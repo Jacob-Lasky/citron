@@ -74,9 +74,11 @@ All weights use the CPU decoder's layout, packed in memory at load without chang
 
 ### Automatic expert split
 
-With `--gpu-experts auto`, Metal runs attention and the CPU initially handles all eight routed experts per layer. Every 32 target forwards, Citron moves one more routed expert to Metal until it has tried two splits beyond the fastest so far or reached eight. It measures the three fastest splits for another 32 forwards each and selects the highest throughput over the full 64 forwards per finalist. Throughput is total committed tokens divided by total decode time, excluding output callbacks. Each MTP verification counts as one forward and commits one or two tokens.
+With `--gpu-experts auto`, Metal runs attention and the CPU initially handles all eight routed experts per layer. Citron tries each split for 128 target forwards, skipping the first 32 to let the processors adjust to the load. It ranks splits by committed tokens divided by decode time over the remaining 96 forwards, excluding output callbacks. Each MTP verification counts as one forward and commits one or two tokens.
 
-The server keeps the tuner state across requests and sessions. After selecting a split, Citron compares the median throughput of the last three 32-forward windows with the median of the preceding four. A change of at least 20% in either direction restarts the search from zero GPU experts with fresh measurements. Citron reports each measurement during the search, the selected split and any restart on stderr. Each split also assigns the same fraction of Q4_K recurrent QKV/gate and vocabulary projection rows to Metal. For example, at four GPU experts, Metal computes half the rows. This includes the MTP draft vocabulary projection. The verifier shares weight loads across its two rows. The shared expert, recurrent state update and recurrent output projection stay on the CPU.
+Citron moves one more routed expert to Metal at each step until it has tried two splits beyond the fastest so far or reached eight. It reports each measurement and the winning split on stderr. The server carries the search across requests and sessions and keeps the winner for the lifetime of the model.
+
+Each split also assigns the same fraction of Q4_K recurrent QKV/gate and vocabulary projection rows to Metal. For example, at four GPU experts, Metal computes half the rows. This includes the MTP draft vocabulary projection. The verifier shares weight loads across its two rows. The shared expert, recurrent state update and recurrent output projection stay on the CPU.
 
 Auto keeps attention on Metal even at zero routed experts. Use `--gpu-experts 0` for CPU-only decode or `--gpu-experts N` with 1–8 for a fixed hybrid split.
 

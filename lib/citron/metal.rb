@@ -42,74 +42,38 @@ module Citron
       attr_reader :count, :settled
 
       def initialize
-        start_search
+        @count = 0
+        @settled = false
+        @tokens = @elapsed = @forwards = 0
+        @rates = []
       end
 
       def observe(tokens,elapsed)
-        @tokens += tokens
-        @elapsed += elapsed
-        @forwards += 1
-        return if @forwards<32
-
-        if @settled
-          monitor(@tokens.fdiv(@elapsed))
-        else
-          @total_tokens[@count] += @tokens
-          @total_time[@count] += @elapsed
-          check_split
+        # Let the CPU and GPU adjust to the new load before measuring.
+        if @forwards>=32
+          @tokens += tokens
+          @elapsed += elapsed
         end
-        @tokens = @elapsed = @forwards = 0
+        @forwards += 1
+        return if @forwards<128
+
+        @rates << @tokens.fdiv(@elapsed)
+        warn 'Checking expert split %s, %.2f tok/s over 96 forwards' % [split,@rates.last]
+        best = @rates.each_index.max_by { |i| @rates[i] }
+        # Allow one dip before stopping the scan.
+        if @count<8 && @count-best<2
+          @count += 1
+          @tokens = @elapsed = @forwards = 0
+        else
+          @count = best
+          @settled = true
+          warn 'Settled on expert split %s, %.2f tok/s' % [split,@rates[best]]
+        end
       end
 
       private
 
-      def start_search
-        @count = 0
-        @settled = false
-        @tokens = @elapsed = @forwards = 0
-        @total_tokens = Array.new(9,0)
-        @total_time = Array.new(9,0.0)
-        @finalists = nil
-      end
-
-      def rate(i) = @total_tokens[i].fdiv(@total_time[i])
       def split = "#{8-@count} CPU / #{@count} GPU"
-
-      def check_split
-        warn 'Checking expert split %s, %.2f tok/s over %d forwards' % [split,rate(@count),@finalists ? 64 : 32]
-        unless @finalists
-          # Allow one dip before stopping the scan. Give the three fastest
-          # splits another window each and pool both windows for the decision.
-          ranked = (0..@count).sort_by { |i| -rate(i) }
-          if @count<8 && @count-ranked.first<2
-            @count += 1
-            return
-          end
-          @finalists = ranked.first(3)
-          @pending = @finalists.dup
-        end
-        unless @pending.empty?
-          @count = @pending.shift
-          return
-        end
-        @count = @finalists.max_by { |i| rate(i) }
-        @settled = true
-        @rates = []
-        warn 'Settled on expert split %s, %.2f tok/s' % [split,rate(@count)]
-      end
-
-      def monitor(rate)
-        @rates << rate
-        return if @rates.size<7
-        # Compare the median of the last three windows with the preceding four.
-        earlier = @rates.first(4).sort
-        baseline = (earlier[1]+earlier[2])*0.5
-        recent = @rates.last(3).sort[1]
-        @rates.shift
-        return if recent>baseline*0.8 && recent<baseline*1.2
-        warn 'Restarting expert split search at 8 CPU / 0 GPU, %.2f to %.2f tok/s' % [baseline,recent]
-        start_search
-      end
     end
 
     attr_reader :tokens, :state_bytes
@@ -294,6 +258,7 @@ module Citron
     def tune_experts(start,tokens)
       @split.observe(tokens,Process.clock_gettime(Process::CLOCK_MONOTONIC_RAW)-start)
       @device.metal_experts = @split.count if @split.count!=@device.metal_experts
+      @split = nil if @split.settled
     end
 
     def propose(anchor,sampling)
