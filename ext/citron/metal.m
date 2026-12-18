@@ -13,12 +13,15 @@
 // buffer may be in flight. The CPU can prepare the next row batch meanwhile.
 @interface CitronDevice : NSObject {
   @public
+    // MTLBuffer.contents returns an inner pointer. Access the owning ivars
+    // directly so ARC doesn't autorelease a property getter's result and
+    // keep the entire model alive after close on Ruby threads without a pool.
+    id<MTLBuffer> weights, arena;
     int transferring;
 }
 @property id<MTLDevice> device;
 @property id<MTLCommandQueue> queue;
 @property id<MTLLibrary> library;
-@property id<MTLBuffer> weights, arena;
 @property NSMutableDictionary *pipelines;
 @property id<MTLCommandBuffer> pending;
 @end
@@ -82,13 +85,13 @@ static VALUE open_device(VALUE klass, VALUE source, VALUE file, VALUE ranges, VA
         }
         if (bytes > d.device.maxBufferLength || scratch > d.device.maxBufferLength)
             rb_raise(rb_eRangeError, "model exceeds Metal maxBufferLength");
-        d.weights = [d.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        d.arena = [d.device newBufferWithLength:scratch options:MTLResourceStorageModeShared];
-        if (!d.weights || !d.arena || !d.queue) {
-            d.weights = d.arena = nil;
+        d->weights = [d.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        d->arena = [d.device newBufferWithLength:scratch options:MTLResourceStorageModeShared];
+        if (!d->weights || !d->arena || !d.queue) {
+            d->weights = d->arena = nil;
             rb_raise(rb_eNoMemError, "Metal allocation failed");
         }
-        char *dest = d.weights.contents;
+        char *dest = d->weights.contents;
         for (long i = 0; i < RARRAY_LEN(ranges); i += 2) {
             off_t pos = NUM2LL(rb_ary_entry(ranges, i));
             size_t remaining = NUM2SIZET(rb_ary_entry(ranges, i + 1));
@@ -98,7 +101,7 @@ static VALUE open_device(VALUE klass, VALUE source, VALUE file, VALUE ranges, VA
                     continue;
                 if (n <= 0) {
                     int err = errno;
-                    d.weights = d.arena = nil;
+                    d->weights = d->arena = nil;
                     if (n < 0)
                         rb_syserr_fail(err, "reading weights");
                     rb_raise(rb_eEOFError, "short weight file");
@@ -116,9 +119,9 @@ static void *region(CitronDevice *d, VALUE offset, size_t n) {
     size_t pos = NUM2SIZET(offset);
     if (d.pending)
         rb_raise(rb_eRuntimeError, "Metal work in flight");
-    if (pos > d.arena.length || n > d.arena.length - pos)
+    if (pos > d->arena.length || n > d->arena.length - pos)
         rb_raise(rb_eRangeError, "outside Metal arena");
-    return (char *)d.arena.contents + pos;
+    return (char *)d->arena.contents + pos;
 }
 
 static VALUE read_arena(VALUE self, VALUE offset, VALUE bytes) {
@@ -153,10 +156,10 @@ static VALUE transfer_arena(VALUE self, VALUE file, VALUE position, VALUE offset
 // Shared-storage buffers for a CPU decoder attached to this device.
 void citron_metal_memory(VALUE self, void **weights, size_t *weight_bytes, void **arena, size_t *arena_bytes) {
     CitronDevice *d = get_device(self);
-    *weights = d.weights.contents;
-    *weight_bytes = d.weights.length;
-    *arena = d.arena.contents;
-    *arena_bytes = d.arena.length;
+    *weights = d->weights.contents;
+    *weight_bytes = d->weights.length;
+    *arena = d->arena.contents;
+    *arena_bytes = d->arena.length;
 }
 
 // Normally one command buffer covers all 40 layers. Projections write
@@ -423,8 +426,8 @@ void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *lay
             return NULL;
         CitronHybrid *h = [CitronHybrid new];
         h->queue = d.queue;
-        h->weights = d.weights;
-        h->arena = d.arena;
+        h->weights = d->weights;
+        h->arena = d->arena;
         h->scratch = [d.device newBufferWithLength:(PARTIAL + 2 * PARTS * 4096) * 4 options:MTLResourceStorageModeShared];
         h->mailbox = [d.device newBufferWithLength:(MAIL_OUTPUT + 8 * 2048) * 4 options:MTLResourceStorageModeShared];
         h->projection[0] = hybrid_pipeline(lib, nil, "hybrid_projection");
@@ -482,7 +485,7 @@ static VALUE pack_weights(VALUE self, VALUE list) {
     CitronDevice *d = get_device(self);
     if (d.pending)
         rb_raise(rb_eRuntimeError, "Metal work in flight");
-    citron_pack_weights(d.weights.contents, d.weights.length, list);
+    citron_pack_weights(d->weights.contents, d->weights.length, list);
     return self;
 }
 
@@ -494,8 +497,8 @@ static VALUE submit(VALUE self, VALUE commands, VALUE position, VALUE count, VAL
         Check_Type(commands, T_ARRAY);
         id<MTLCommandBuffer> cb = [d.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setBuffer:d.weights offset:0 atIndex:0];
-        [enc setBuffer:d.arena offset:0 atIndex:1];
+        [enc setBuffer:d->weights offset:0 atIndex:0];
+        [enc setBuffer:d->arena offset:0 atIndex:1];
         uint32_t batch[] = {NUM2UINT(position), NUM2UINT(count), RTEST(save)};
         uint32_t origin = batch[0];
         [enc setBytes:batch length:sizeof(batch) atIndex:3];
