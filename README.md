@@ -1,42 +1,22 @@
 # Citron for MacBook Pro
 
-This branch targets the MacBook Pro (M4 Pro, 24 GB) running Qwen4-35B-A3B-UD-IQ1_S with about 10 GiB of memory. With fixed hybrid settings and MTP, it decoded **106.66 tokens/s** on a 45-token prompt and **100.82 tokens/s** on a 65,024-token Python prompt.
+Citron runs [Qwen4-35B-A3B-UD-IQ1_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) on a 24 GB M4 Pro using about 10 GiB of memory. With optimal settings and MTP, it decoded **106.66 tokens/s** on a 45-token prompt and **100.82 tokens/s** on a 65,024-token Python prompt.
 
-The table shows tokens/s for 65,024-token prompts in a 65,536-token window. The fixed settings skip calibration. The default hybrid decoder starts at zero GPU experts and needs more than one 256-token response to finish tuning.
+Throughput in tokens/s with 65,024-token prompts in the default 64K window.
 
-| Hybrid settings | English prefill | English decode | Python prefill | Python decode |
+| Workload | Prefill | Decode | Prefill (MTP) | Decode (MTP) |
 | --- | ---: | ---: | ---: | ---: |
-| `--hybrid-experts 4 --hybrid-dense 3` | 610.10 | 79.01 | 610.46 | 81.35 |
-| `--hybrid-experts 4 --hybrid-dense 2 --mtp` | 600.99 | 83.77 | 600.94 | 100.82 |
+| English | 610.10 | 79.01 | 600.99 | 83.77 |
+| Python | 610.46 | 81.35 | 600.94 | 100.82 |
 
-We measured Metal prefill in fresh CLI runs with the default hybrid decoder. Fixed-split decode rates pool three 256-token continuations per prompt from saved prefill checkpoints. See [the MacBook benchmarks](benchmark-macbook.md#65024-token-prompts) for the default settings, CPU and GPU results.
+[Build and use](benchmark-macbook.md#build-and-use) · [Benchmarks](benchmark-macbook.md#65024-token-prompts) · [Hybrid tuning](benchmark-macbook.md#automatic-expert-split)
 
-Features:
-
-- Metal handles prefill. The CLI and server default to `--decode hybrid`, which runs attention on Metal. Use `--decode cpu` to run all decode operations on the CPU, including attention.
-- Hybrid decode [tunes the GPU shares](benchmark-macbook.md#automatic-expert-split) for routed experts and dense projections independently. Both options default to `auto`. Set either option to fix just that share, or both to skip calibration. The server carries the search and its result across requests.
-- `--hybrid-experts N` targets N/8 of routed expert work on Metal (0–8, fractional values allowed). Ordinary decode rounds to the nearest whole expert. With `--mtp`, the verifier chooses the closest mix of paired and single jobs in each layer.
-- `--hybrid-dense N` assigns N/8 of the Q4_K recurrent QKV/gate and vocabulary projection rows to Metal (integer 0–8). For example, `--mtp --hybrid-experts 3.7 --hybrid-dense 2` targets 46.25% of expert work and 25% of dense rows. Setting both to zero keeps attention on Metal. Hybrid splits use the same Q8_K integer arithmetic. Switching between CPU and Metal attention can change token choices due to rounding.
-- Use `--cpu-threads N` to set the worker count (1–64, default one per performance core). Auto falls back to CPU decode with one worker or if the startup check fails. A fixed positive split requires at least two CPU workers and a successful check. Citron resubmits work if Metal stops waiting for input and reports an error if the request cannot complete.
-- Use `--decode gpu` for full Metal decode with FP32 attention queries. Omit `--cpu-threads` in this mode. It uses integer dot products for IQ1_S gate and up projections and floating-point activations for the remaining expert projections. This can change token choices.
-- Peak footprint at 64K context was 9.57 GiB without MTP and 10.18 GiB with MTP. The n-gram table and token embeddings stay on the SSD.
-- Contexts up to 256K, about 0.7 GiB more per 64K.
-- CPU and hybrid decode use INT8 attention queries. The CPU uses FP32 below 64 visible positions.
-- MTP with `--mtp`.
-- The server caches up to four sessions by default (`--cache-sessions`) and runs one generation at a time. Both Metal and Vulkan use temporary files for prompt checkpoints and inactive sessions by default on macOS. Use `--cache-storage ram` to keep them in memory.
-
-**Vision on macOS.** For the CPU image encoder, we recommend [ggml-org’s Q8_0 projector for Qwen4-35B-A3B (586 MiB)](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf). It is 275 MiB smaller than BF16 and encoded two test images about 12× faster on an M4 Pro. Citron memory-maps the weights so macOS can reclaim the pages between images. The Metal server does not yet accept `--mmproj`.
-
-**Vulkan development on Apple silicon.** To exercise the Linux backend through MoltenVK, build and run with `CITRON_VULKAN=1`. The two builds coexist. Omit the variable to use Metal. Set `model` to the first GGUF shard before running the example.
-
-```sh
-brew install vulkan-headers vulkan-loader molten-vk shaderc spirv-tools
-CITRON_VULKAN=1 rake compile
-echo 'The capital of France is' | CITRON_VULKAN=1 bin/citron --model "$model" --raw-prompt --temperature 0 --max-output-tokens 8
-CITRON_VULKAN=1 CITRON_VULKAN_MODEL="$model" ruby test/prompt_cache_test.rb --name /vulkan/
-```
-
-MoltenVK uses 16-token prefill batches because widths of 32 and above use RDNA3 cooperative matrices. On Linux, Vulkan defaults to RAM. Use `--cache-storage file` to enable the same file-backed cache as on macOS. Use an RDNA3 GPU to test wide prefill and measure Linux performance.
+- Metal handles prefill.
+- Hybrid decode auto-tunes the CPU/GPU split by default. On our M4 Pro, the best fixed settings were `--hybrid-experts 4` and `--hybrid-dense 3` (`--hybrid-dense 2` with MTP).
+- Enable multi-token prediction with `--mtp`.
+- Contexts up to 256K cost about 0.7 GiB per additional 64K tokens.
+- The server caches four sessions by default and stores inactive sessions on disk.
+- The default macOS backend (Metal) does not support image input.
 
 The rest of this README is unchanged from upstream.
 

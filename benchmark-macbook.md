@@ -92,6 +92,19 @@ Metal uses one shared allocation for packed weights. The 32 MiB n-gram cache and
 
 All weights use the CPU decoder's layout, packed in memory at load without changing either file, and the Metal kernels read the same layout. The CPU kernels quantize activations, so greedy outputs can differ from `--decode gpu`. See the [CPU measurements](#cpu-generation-on-m4-pro) and the [MTP comparison](#cpu-mtp-on-m4-pro).
 
+### Testing the Vulkan backend on macOS
+
+Developers can use MoltenVK to test the Linux backend on Apple silicon, including session restore. Set `model` to the first GGUF shard.
+
+```sh
+brew install vulkan-headers vulkan-loader molten-vk shaderc spirv-tools
+CITRON_VULKAN=1 rake compile
+echo 'The capital of France is' | CITRON_VULKAN=1 bin/citron --model "$model" --raw-prompt --temperature 0 --max-output-tokens 8
+CITRON_VULKAN=1 CITRON_VULKAN_MODEL="$model" ruby test/prompt_cache_test.rb --name /vulkan/
+```
+
+MoltenVK uses 16-token prefill batches. Wider batches require RDNA3 cooperative matrices. Omit `CITRON_VULKAN` to use the default Metal build.
+
 ### Automatic expert split
 
 With `--decode hybrid`, Metal always runs attention. The CLI and server default to `--hybrid-experts auto --hybrid-dense auto`. Either option can be fixed independently. For example, `--hybrid-dense 2` holds the Metal share of dense projection rows at 25% while the decoder searches for the best expert split.
