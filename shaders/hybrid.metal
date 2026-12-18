@@ -123,3 +123,75 @@ kernel void hybrid_reduce(STOP_FLAG, volatile coherent(system) device uint *dst 
     dst[gid.y*4096+gid.x]=as_type<uint>(sum);
     system_fence();
 }
+
+// One SIMD group consumes a four-row Q4Panel at a time. Each half handles
+// one of two adjacent blocks, four lanes per output and 64 weights per lane.
+// Share the weight loads across both verifier rows and accumulate the two
+// blocks in NEON k_block order so changing the split preserves the logits.
+#pragma METAL fp math_mode(safe)
+template <ushort N>
+inline void project_q4(device const uint *w, device const uint *input,
+                       volatile coherent(system) device float *y, uint idx, ushort lane) {
+    uint panel=input[1]/4+idx/32, row=lane%4, j=(lane/4)%4;
+    device const uint *weights=w+ulong(input[0])+panel*(8*144);
+    float total[N]={};
+    for (ushort b=0; b<8; b+=2) {
+        uint ib=b+lane/16;
+        device const uint *p=weights+ib*144;
+        device const uint *x=input+4+ib*73;
+        int lo[N]={}, hi[N]={};
+        #pragma unroll
+        for (ushort k=0; k<8; k++) {
+            uint z=p[16+j*32+4*k+row];
+            short4 l=short4(as_type<uchar4>(z&0x0f0f0f0fu));
+            short4 h=short4(as_type<uchar4>((z>>4)&0x0f0f0f0fu));
+            #pragma unroll
+            for (ushort r=0; r<N; r++) {
+                device const uint *q=x+r*8*73;
+                lo[r]+=sum4(int4(l*short4(as_type<char4>(q[1+j*16+k]))));
+                hi[r]+=sum4(int4(h*short4(as_type<char4>(q[1+j*16+k+8]))));
+            }
+        }
+        // Unpack the six-bit scales and minima for the two nibbles.
+        uint k0=(j%2)*2;
+        uint sa=p[4+k0]>>(row*8), sb=p[5+k0]>>(row*8);
+        uint ma=p[8+k0]>>(row*8), mb=p[9+k0]>>(row*8);
+        if (j>=2) {
+            uint a=p[12+k0]>>(row*8), c=p[13+k0]>>(row*8);
+            sa=(a&15)|((sa>>2)&48); sb=(c&15)|((sb>>2)&48);
+            ma=((a>>4)&15)|((ma>>2)&48); mb=((c>>4)&15)|((mb>>2)&48);
+        }
+        device const half *f=(device const half *)p;
+        #pragma unroll
+        for (ushort r=0; r<N; r++) {
+            device const uint *q=x+r*8*73;
+            short2 a=as_type<short2>(q[65+j*2]), c=as_type<short2>(q[66+j*2]);
+            int dots=lo[r]*int(sa&63)+hi[r]*int(sb&63);
+            int bias=(a.x+a.y)*int(ma&63)+(c.x+c.y)*int(mb&63);
+            dots+=simd_shuffle_xor(dots,4); dots+=simd_shuffle_xor(dots,8);
+            bias+=simd_shuffle_xor(bias,4); bias+=simd_shuffle_xor(bias,8);
+            float d=float(f[row])*as_type<float>(q[0]), m=float(f[row+4])*as_type<float>(q[0]);
+            total[r]=fma(-m,float(bias),total[r]);
+            total[r]=fma(d,float(dots),total[r]);
+            total[r]=fma(-simd_shuffle_xor(m,16),float(simd_shuffle_xor(bias,16)),total[r]);
+            total[r]=fma(simd_shuffle_xor(d,16),float(simd_shuffle_xor(dots,16)),total[r]);
+        }
+    }
+    if (lane<4) {
+        for (ushort r=0; r<N; r++)
+            y[input[2+r]+4*panel+row]=total[r];
+        system_fence();
+    }
+}
+
+kernel void hybrid_projection(device const uint *w [[buffer(0)]], device const uint *input [[buffer(1)]],
+                              volatile coherent(system) device float *y [[buffer(2)]], STOP_FLAG,
+                              uint idx [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    if (!stopped) project_q4<1>(w,input,y,idx,lane);
+}
+
+kernel void hybrid_projection_pair(device const uint *w [[buffer(0)]], device const uint *input [[buffer(1)]],
+                                   volatile coherent(system) device float *y [[buffer(2)]], STOP_FLAG,
+                                   uint idx [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    if (!stopped) project_q4<2>(w,input,y,idx,lane);
+}
