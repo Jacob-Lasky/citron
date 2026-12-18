@@ -1,4 +1,4 @@
-# Citron for MacBook Pro
+# Citron for Mac
 
 Citron runs [Qwen4-35B-A3B-UD-IQ1_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) on a 24 GB M4 Pro using about 10 GiB of memory. With [optimal settings and MTP](benchmark-macbook.md#automatic-expert-split), it decoded **106.66 tokens/s** on a 45-token prompt and **100.82 tokens/s** on a 65,024-token Python prompt.
 
