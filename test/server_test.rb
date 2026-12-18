@@ -134,8 +134,8 @@ class ServerTest < Minitest::Test
   end
 
   def test_disconnect_during_prefill_and_decode
-    path = ENV['CITRON_METAL_MODEL']
-    skip unless path && defined?(Citron::MetalDevice)
+    path = ENV[Citron::METAL ? 'CITRON_METAL_MODEL' : 'CITRON_VULKAN_MODEL']
+    skip unless path
     server = Citron::Server.new(path,context_size:4096,temperature:0,reasoning:'off',seed:1)
     cache = server.instance_variable_get(:@cache)
     request = lambda do |socket,progress,reuse|

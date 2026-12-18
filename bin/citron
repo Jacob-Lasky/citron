@@ -90,7 +90,7 @@ parser = OptionParser.new do |opts|
   opts.on('--cache-storage MODE', %w[file ram], "Prompt cache storage: file or ram (default #{Citron::CACHE_STORAGE})") do |v|
     server_options[:cache_storage] = v.to_sym
   end
-  opts.on('--cache-size MIB', Integer, 'Prompt cache budget in MiB (default 8192)') do |v|
+  opts.on('--cache-size MIB', Integer, 'Prompt cache budget in MiB (default 1024)') do |v|
     raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end

@@ -101,7 +101,7 @@ module Citron
       app&.close
     end
 
-    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
+    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 1024,
                    cache_storage: CACHE_STORAGE, mmproj: nil, model_id: nil, mtp: false, cpu_threads: nil, gpu_experts: :auto, gpu_dense: nil,
                    reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
       if defined?(MetalDevice)

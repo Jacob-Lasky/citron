@@ -110,6 +110,50 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  def test_cached_wide_tails_cover_aligned_remainders_without_changing_short_schedules
+    graph = Citron::Qwen4PromptGraph
+    [16,511,1024,4095].each do |first|
+      modes = graph.tail_modes(4096,first,cached:true)
+      widths, slots = modes.transpose
+      assert_equal widths.uniq.sort.reverse, widths
+      assert_equal slots.uniq, slots
+      short = graph.tail_modes(4096,first).select { |w,_| w < 128 }
+      assert_equal short, modes.select { |w,_| w < 128 }
+      (0...4096).step(128) do |n|
+        assert_equal 0, widths.take_while { |w| w >= 128 }.reduce(n) { |left,w| left % w }
+      end
+      assert_empty [2048,1024,512,256,128] - widths
+    end
+    refute_includes graph.tail_modes(4096,511).map(&:first), 2048
+    assert_equal graph.tail_modes(512,511), graph.tail_modes(512,511,cached:true)
+  end
+
+  # Checkpoints thin out with distance from the tail. The kept set stays valid
+  # as the tail advances, so a dropped position is never needed again, and a
+  # rewind of d tokens re-prefills at most max(SPACING, GROWTH*d) tokens.
+  def test_checkpoints_thin_out_geometrically_from_the_tail
+    spacing = Citron::PromptCache::SPACING
+    growth = Citron::PromptCache::GROWTH
+    thin = Citron::PromptCache.method(:thin_checkpoints)
+    {32 => 12, 128 => 16}.each do |blocks,limit|
+      set = []
+      tails = (1..blocks).flat_map { |i| [i*spacing-1234, i*spacing] }
+      tails.each do |tail|
+        kept = thin.(set,tail)
+        assert_empty kept - set
+        set = kept << tail
+        # Every later tail accepts the current set without changes.
+        assert_equal set - [tail], thin.(set - [tail],tail) if tail == tails.last
+      end
+      tail = tails.last
+      assert_operator set.size, :<=, limit
+      (spacing...tail).step(997) do |r|
+        nearest = ([0] + set.select { |n| n <= r }).max
+        assert_operator r-nearest, :<=, [spacing, growth*(tail-r)].max
+      end
+    end
+  end
+
   def with_cache(sessions: 4, ram_mib: 8192)
     cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib,storage: :ram)
     open = ->(*, **, &ready) { ready.call(Target.new) }
