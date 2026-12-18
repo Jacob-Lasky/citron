@@ -7,9 +7,7 @@ Throughput (tokens/s) with 65,024-token prompts in a 64K window:
 | Configuration | English prefill | English decode | Python prefill | Python decode |
 | --- | ---: | ---: | ---: | ---: |
 | Default (INT8 attention) | 613.4 | 62.72 | 613.0 | 63.21 |
-| `--cpu-attention fp32` | 612.7 | 60.36 | 613.0 | 60.52 |
 | `--mtp` | 602.2 | 56.98 | 602.0 | 64.69 |
-| `--mtp --cpu-attention fp32` | 601.1 | 55.42 | 601.8 | 64.19 |
 
 Features:
 
@@ -18,7 +16,7 @@ Features:
 - Use `--gpu-decode` for full Metal decode. It uses integer dot products for IQ1_S gate and up projections and floating-point activations for the remaining expert projections. This can change token choices.
 - 9.5 GiB peak at 64K context, mostly the 8.4 GiB of weights. The n-gram table and token embeddings stay on the SSD.
 - Contexts up to 256K, about 0.7 GiB more per 64K.
-- CPU and hybrid decode quantize attention queries to INT8 by default (`--cpu-attention fp32` to disable).
+- CPU and hybrid decode use INT8 attention queries. The CPU uses FP32 below 64 visible positions.
 - MTP with `--mtp`.
 - The server caches up to four sessions by default (`--cache-sessions`) and runs one generation at a time. Both Metal and Vulkan use temporary files for prompt checkpoints and inactive sessions by default on macOS. Use `--cache-storage ram` to keep them in memory.
 

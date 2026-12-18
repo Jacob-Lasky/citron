@@ -194,8 +194,8 @@ class CPUDeviceTest < Minitest::Test
     end
   end
 
-  def test_grouped_attention
-    # Compare the original pair traversal and the blocked one, including
+  def test_sdot_attention
+    # Compare SDOT with the FP32 pair traversal, including
     # partial pools, a sparse selection, and uneven worker assignments.
     cap = 2100
     q,selected,kv = 0,4096,8192
@@ -217,16 +217,15 @@ class CPUDeviceTest < Minitest::Test
         [63,64,65,130,2048,2099].each do |n|
           pools = (0...n/4).to_a.shuffle(random:random).take(512)
           dev.write(selected*4,(pools+[n/4]).pack('L*'))
-          pair,group,sdot = [:pair,:group,:sdot].map do |mode|
-            dev.attention_mode = mode
+          pair,sdot = [:pair,:sdot].map do |mode|
+            dev.force_pair_attention = mode==:pair
             dev.write(logits*4,"\0"*((out+4096-logits)*4))
             dev.run(n-1,true)
             dev.read(out*4,4096*4)
           end
-          assert pair==group,"attention differs at #{n} positions on #{threads} workers"
-          diff = group.unpack('e*').zip(sdot.unpack('e*')).map { |a,b| (a-b).abs }.max
+          diff = pair.unpack('e*').zip(sdot.unpack('e*')).map { |a,b| (a-b).abs }.max
           assert_operator diff,:<,0.002
-          assert_equal group,sdot if n<64
+          assert_equal pair,sdot if n<64
         end
         # With power-of-two scales, integer queries and keys, the two
         # traversals should agree exactly. Include a zero query block.
@@ -235,12 +234,12 @@ class CPUDeviceTest < Minitest::Test
         dev.write(q*4,query.flatten.map { |x| x/128.0 }.pack('e*'))
         dev.write(kv*4,Array.new(130*32) { [0x2000].pack('S')+random.bytes(32) }.join)
         dev.write(selected*4,(0..32).to_a.pack('L*'))
-        group,sdot = [:group,:sdot].map do |mode|
-          dev.attention_mode = mode
+        pair,sdot = [:pair,:sdot].map do |mode|
+          dev.force_pair_attention = mode==:pair
           dev.run(129,true)
           dev.read(out*4,4096*4)
         end
-        assert group==sdot
+        assert pair==sdot
       ensure
         dev&.close
       end
@@ -279,14 +278,15 @@ class CPUDeviceTest < Minitest::Test
       rows << Digest::SHA256.digest(dev.read(logits,MetalGraph::VOCAB*4))
       proposal ? {proposal.call(position)=>1.0} : actual
     end
-    [:group,:sdot].each do |mode|
-      dev.attention_mode = mode
+    [:pair,:sdot].each do |mode|
+      dev.force_pair_attention = mode==:pair
       # Compare MTP against single-row decode with the same attention
       # arithmetic. Keep Metal attention active at split zero to compare
       # hybrid projections against NEON without changing attention rounding.
       hybrid_rows = {}
       [nil,0,4,8].each do |count|
         if count
+          break if mode==:pair
           break unless dev.enable_metal_experts(8,MetalGraph.expert_source)
           dev.metal_experts = count
         end

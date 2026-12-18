@@ -283,41 +283,6 @@ static void attention(const float *q, const uint32_t *selected, const block_q8_0
     }
 }
 
-// A selected pool contains four consecutive keys. Expand each key once
-// for all eight queries. Keep dot's four accumulators and reduction order.
-static void attention_keys(const float *q, const uint32_t *selected, const block_q8_0 *kv, float *scores, int group,
-                           int pool, int n, int pos) {
-    int count = n - pool * 4;
-    if (count > 4)
-        count = 4;
-    float keys[4][256];
-    for (int j = 0; j < count; j++) {
-        unsigned at = selected[pool] * 4 + j;
-        if (at > (unsigned)pos)
-            at = 0;
-        expand_q8(kv + at * 32 + group * 8, keys[j]);
-    }
-    for (int h = group * 8; h < group * 8 + 8; h++) {
-        float *s = scores + h * 2056 + pool * 4;
-        const float *x = q + h * 256;
-        if (count < 4) {
-            for (int j = 0; j < count; j++)
-                s[j] = dot(x, keys[j], 256) * 0.0625f;
-            continue;
-        }
-        float32x4_t sum[4][4] = {0};
-        for (int k = 0; k < 256; k += 16) {
-            for (int r = 0; r < 4; r++) {
-                float32x4_t v = vld1q_f32(x + k + 4 * r);
-                for (int j = 0; j < 4; j++)
-                    sum[j][r] = vfmaq_f32(sum[j][r], v, vld1q_f32(keys[j] + k + 4 * r));
-            }
-        }
-        for (int j = 0; j < 4; j++)
-            s[j] = vaddvq_f32((sum[j][0] + sum[j][1]) + (sum[j][2] + sum[j][3])) * 0.0625f;
-    }
-}
-
 // Each SDOT lane scores one query head. Interleave the query bytes once
 // per worker and KV head. Keys stay in the cache's native Q8_0 layout.
 typedef struct {

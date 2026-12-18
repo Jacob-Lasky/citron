@@ -20,7 +20,7 @@ typedef struct {
 
 void *citron_hybrid_open(VALUE metal, VALUE source, const CitronExpertLayer *layers);
 void citron_hybrid_close(void *hybrid);
-void citron_hybrid_begin(void *hybrid, int rows, int pos, int quantize, int count, enum CitronHeadMode head);
+void citron_hybrid_begin(void *hybrid, int rows, int pos, int count, enum CitronHeadMode head);
 void citron_hybrid_send_projection(void *hybrid, unsigned task, uint32_t weight, uint32_t first, uint32_t y, uint32_t y2,
                                    const void *a, const void *b);
 int citron_hybrid_receive_projection(void *hybrid, unsigned task);

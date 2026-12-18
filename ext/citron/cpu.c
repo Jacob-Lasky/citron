@@ -77,7 +77,7 @@ struct CPU {
     pthread_cond_t branch;
 
     enum { SERIAL, STATIC, DYNAMIC, REJOIN, HELPERS } schedule;
-    enum { GROUPED_QK, PAIR_QK, SDOT_QK } attention;
+    int force_pair_attention; // FP32 reference for diagnostics
     int profile, steps;
     uint64_t ffn_ns;
     int measure, split_layers;
@@ -873,7 +873,6 @@ static void execute(CPU *d, int id) {
         Command *c = d->active + step;
         int pos = d->pos + c->second, pools = (pos + 1) / 4;
         int visible = pos < 2051 ? pos + 1 : 2048 + (pos + 1) % 4;
-        int pairs = d->attention == PAIR_QK || visible < 64;
         const uint32_t *p = c->p;
 #define A(i) (d->a + p[i])
 #define W(i) (d->w + p[i])
@@ -1080,20 +1079,14 @@ static void execute(CPU *d, int id) {
                     step += 3 * rows - 1;
                     break;
                 }
-                if (pairs) {
+                if (visible < 64 || d->force_pair_attention) {
                     EACH(j, 8)
                     attention(A(0), (const uint32_t *)A(1), (const block_q8_0 *)A(2), A(3), A(4), 2 * j, pos);
                     step += 2;
                 } else {
                     int groups = (visible + 3) / 4;
-                    if (d->attention == SDOT_QK) {
-                        attention_sdot(A(0), (const uint32_t *)A(1), (const block_q8_0 *)A(2), A(3),
-                                       2 * groups * id / nt, 2 * groups * (id + 1) / nt, groups, pos);
-                        break;
-                    }
-                    EACH(j, 2 * groups)
-                    attention_keys(A(0), (const uint32_t *)A(1), (const block_q8_0 *)A(2), A(3), j / groups, j % groups,
-                                   visible, pos);
+                    attention_sdot(A(0), (const uint32_t *)A(1), (const block_q8_0 *)A(2), A(3),
+                                   2 * groups * id / nt, 2 * groups * (id + 1) / nt, groups, pos);
                 }
                 break;
             case OP_softmax:
@@ -1180,7 +1173,7 @@ static void *forward(void *arg) {
     // Verification pairs the final two commands. Drafts only share the head.
     int head = d->metal_experts && !d->probe && d->active[d->end - 1 - verify].projection == CITRON_HEAD;
     if (d->offload || head)
-        citron_hybrid_begin(d->hybrid, 1 + verify, d->pos, d->attention == SDOT_QK, d->metal_experts,
+        citron_hybrid_begin(d->hybrid, 1 + verify, d->pos, d->metal_experts,
                             !head ? CITRON_SKIP_HEAD : d->offload ? CITRON_WITH_HEAD : CITRON_HEAD_ONLY);
     for (int i = 0; i < 32; i++) {
         float freq = powf(1e7f, -i / 32.f);
@@ -1302,17 +1295,8 @@ static VALUE schedule_cpu(VALUE self, VALUE value) {
     return value;
 }
 
-static VALUE attention_mode_cpu(VALUE self, VALUE value) {
-    CPU *d = device(self);
-    ID mode = SYM2ID(value);
-    if (mode == rb_intern("group"))
-        d->attention = GROUPED_QK;
-    else if (mode == rb_intern("pair"))
-        d->attention = PAIR_QK;
-    else if (mode == rb_intern("sdot"))
-        d->attention = SDOT_QK;
-    else
-        rb_raise(rb_eArgError, "unknown CPU attention mode");
+static VALUE force_pair_attention_cpu(VALUE self, VALUE value) {
+    device(self)->force_pair_attention = RTEST(value);
     return value;
 }
 
@@ -1862,7 +1846,7 @@ void citron_init_cpu(VALUE citron) {
     rb_define_method(klass, "read", read_cpu, 2);
     rb_define_method(klass, "write", write_cpu, 2);
     rb_define_method(klass, "candidates", candidates_cpu, 6);
-    rb_define_method(klass, "attention_mode=", attention_mode_cpu, 1);
+    rb_define_method(klass, "force_pair_attention=", force_pair_attention_cpu, 1);
     rb_define_method(klass, "ffn_ns", ffn_ns_cpu, 0);
     rb_define_method(klass, "ffn_layer_ns", ffn_layer_ns_cpu, 0);
     rb_define_method(klass, "enable_metal_experts", enable_metal_experts, 2);

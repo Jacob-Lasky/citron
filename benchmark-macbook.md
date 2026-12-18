@@ -4,7 +4,7 @@ These measurements use a MacBook Pro with an M4 Pro (8 performance cores, 16-cor
 
 ## Current throughput
 
-All rows come from fresh CLI launches at commit `c8ae056`. INT8 attention, now the default, ran with the equivalent `CITRON_CPU_QK=sdot`, before `--cpu-attention` replaced that variable.
+All rows come from fresh CLI launches at commit `c8ae056`. The INT8 runs used `CITRON_CPU_QK=sdot` at that revision. The grouped FP32 CPU implementation has since been removed.
 
 ### Short prompts
 
@@ -46,7 +46,7 @@ bin/citron --raw-prompt --model "$model" --context-size 65536 --max-output-token
     < build/verifier/strata-code.prompt
 ```
 
-Add `--cpu-attention fp32`, `--mtp` or `--gpu-decode` for the other rows, and use `strata-english.prompt` for English.
+Use `--gpu-experts 0` for the INT8 CPU rows above, adding `--mtp` as indicated. The FP32 CPU rows require the historical revision. Use `--gpu-decode` for the Metal row and `strata-english.prompt` for English.
 
 ## Build and use
 
@@ -72,7 +72,7 @@ Metal uses one shared allocation for packed weights. The 32 MiB n-gram cache and
 
 All weights use the CPU decoder's layout, packed in memory at load without changing either file, and the Metal kernels read the same layout. The CPU kernels quantize activations, so greedy outputs can differ from `--gpu-decode`. See the [CPU measurements](#cpu-generation-on-m4-pro) and the [MTP comparison](#cpu-mtp-on-m4-pro).
 
-CPU generation quantizes attention queries to INT8 for faster scoring with ARM dot products. With `--gpu-experts N` for N above zero, Metal computes attention for both KV heads and rounds queries to the same INT8 grid. Use `--cpu-attention fp32` to keep float32 queries in either mode. Full Metal generation (`--gpu-decode`) always uses float32 queries. See the [speed and prediction comparison](#q8-query-key-scores-on-cpu).
+CPU generation uses FP32 queries below 64 visible positions and quantizes queries to INT8 for ARM dot products at longer lengths. In hybrid mode, Metal computes attention for both KV heads and rounds queries to the same INT8 grid. Full Metal generation (`--gpu-decode`) always uses float32 queries. See the [speed and prediction comparison](#q8-query-key-scores-on-cpu).
 
 ## Earlier measurements
 
@@ -398,7 +398,7 @@ The stage timings above used two adjacent query heads per worker. That expanded 
 
 In all ten attention layers of this checkpoint the Q, K and V projections use Q5_K weights, Q8_K activations and SDOT. The attention calculation itself uses float32 queries, expanded Q8_0 keys and values, and float32 FMA. The indexer's Q and K projections use BF16 with BFDOT. It caches one FP16 key per four tokens and scores that key against four FP32 queries. Scoring is skipped while every pool fits in the 512-pool selection.
 
-Run `diagnostics/bench-cpu-attention "$model" 32 pair` to compare the two CPU traversals. On the 2,967-token retrieval prompt, each mode replayed the same 32 steps six times in alternating order with a warm row cache. All top-20 IDs and scores matched byte for byte. Timings include candidate extraction and exclude prompt processing and output formatting.
+This experiment compared the head-pair and grouped FP32 traversals. On the 2,967-token retrieval prompt, each mode replayed the same 32 steps six times in alternating order with a warm row cache. All top-20 IDs and scores matched byte for byte. Timings include candidate extraction and exclude prompt processing and output formatting.
 
 | CPU attention traversal | QK + softmax + values, ms/token | Whole step, ms/token | Tokens/s |
 | --- | ---: | ---: | ---: |
@@ -409,9 +409,9 @@ Grouped QK took 0.803 ms, softmax 0.134 ms and value accumulation 0.477 ms. In a
 
 #### Q8 query-key scores on CPU
 
-Set `CITRON_CPU_QK=sdot` with `--cpu` to try SDOT for attention scores in prefill and decode. The default is `group` for FP32 scoring. Below 64 visible positions both settings use the head-pair traversal. Each worker quantizes its group's eight query heads in 32-element blocks, retaining float32 scales. Four SDOT lanes score four query heads against the same Q8_0 key. Four consecutive positions share the packed queries. The worker's 2,304-byte panel lives on its stack. KV storage, the indexer, softmax and value accumulation are unchanged.
+These measurements compared SDOT with the former grouped FP32 implementation during CPU prefill and decode. Below 64 visible positions both settings use the head-pair traversal. Each worker quantizes its group's eight query heads in 32-element blocks, retaining float32 scales. Four SDOT lanes score four query heads against the same Q8_0 key. Four consecutive positions share the packed queries. The worker's 2,304-byte panel lives on its stack. KV storage, the indexer, softmax and value accumulation are unchanged.
 
-The following runs used eight workers on the M4 Pro. Run `diagnostics/bench-cpu-attention "$model" 32 sdot` for retrieval or `diagnostics/bench-cpu-attention "$model" 128 sdot code` for code review. The diagnostic saves a grouped FP32 prefix and replays the same reference token IDs in both modes. Each mode runs six times with the order reversed on alternate pairs. The timing covers the decode step through candidate selection. Agreement counts each distinct position once. The top-20 column counts common candidate IDs regardless of rank.
+The following runs used eight workers on the M4 Pro. The diagnostic saved a grouped FP32 prefix and replayed the same reference token IDs in both modes. Each mode runs six times with the order reversed on alternate pairs. The timing covers the decode step through candidate selection. Agreement counts each distinct position once. The top-20 column counts common candidate IDs regardless of rank.
 
 | Prompt | QK ms, FP32 / SDOT | Attention ms, FP32 / SDOT | Tokens/s, FP32 / SDOT | Same top choice | Top-20 overlap |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -421,7 +421,7 @@ The following runs used eight workers on the M4 Pro. Run `diagnostics/bench-cpu-
 
 Attention here covers QK, softmax and value accumulation. The 1,943-token code prompt was also processed from the beginning with SDOT. The first emitted token matched. On the following 128 reference inputs, 120 top choices matched. These comparisons measure prediction changes under forced inputs. A free-running continuation can diverge after the first change.
 
-For the short case, pass a prompt file instead of `code` with 32 steps. The file contained “Explain how this code works in detail and write tests for its numerical accuracy.” on one line followed by the first 30 lines of `src/neon/decode.h`. Timing varied more than the savings in QK. The first step after the common prefix showed RMS differences of 0.01395 in the last layer’s ungated attention output and 0.08742 in the vocabulary logits. Both include changes propagated from earlier layers.
+The current diagnostic compares SDOT against the head-pair FP32 reference. Run `diagnostics/bench-cpu-attention "$model" 32` for retrieval or `diagnostics/bench-cpu-attention "$model" 128 code` for code review. For the short case, pass a prompt file in place of `code` with 32 steps. The file contained “Explain how this code works in detail and write tests for its numerical accuracy.” on one line followed by the first 30 lines of `src/neon/decode.h`. Timing varied more than the savings in QK. The first step after the common prefix showed RMS differences of 0.01395 in the last layer’s ungated attention output and 0.08742 in the vocabulary logits. Both include changes propagated from earlier layers.
 
 #### Parallel pool selection and value prefetch
 

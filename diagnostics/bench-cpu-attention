@@ -10,17 +10,15 @@ def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC_RAW)
 path = ARGV.fetch(0)
 steps = Integer(ARGV.fetch(1,'32'))
 abort 'expected 1..512 steps' unless steps.between?(1,512)
-mode = ARGV.fetch(2,'sdot').to_sym
-abort 'expected sdot or pair' unless [:sdot,:pair].include?(mode)
 prompt = "Remember this access code for the fictional blue lighthouse: 581204. Here are unrelated notes.\n" +
          200.times.map { |i| "Line #{i}: The lake is quiet under the stars.\n" }.join +
          "What is the access code for the blue lighthouse? Start with just the six digits, then explain how to spell each digit in English.\n"
-if ARGV[3]=='code'
+if ARGV[2]=='code'
   source = File.readlines(File.expand_path('../src/neon/decode.h',__dir__)).first(110).join
   prompt = "Review this C code. Explain how every function works and identify possible numerical issues. " \
            "Then write unit tests for the quantization functions.\n\n#{source}"
-elsif ARGV[3]
-  prompt = File.read(ARGV[3])
+elsif ARGV[2]
+  prompt = File.read(ARGV[2])
 end
 begin
   sampling = Sampling.new(temperature:0,reasoning:'off',presence_penalty:0)
@@ -28,12 +26,12 @@ begin
   target = MetalTarget.new(GGUF.new(path),65536,MetalGraph::DEFAULT_BATCH,sampling,cpu_threads:CPUDevice.performance_cores)
   device = target.instance_variable_get(:@device)
   graph = target.instance_variable_get(:@graph)
-  ops = graph.commands(0,1,true)
+  ops = graph.cpu_commands(true)
   names = ops.map(&:first)
   attention = %w[qk softmax attend].map { |op| names.each_index.select { |i| names[i]==op } }
   ids = Vocab.tokens(vocab,sampling.format_prompt(prompt))
   puts "prefilling #{ids.size} tokens"
-  device.attention_mode = :group
+  device.force_pair_attention = true
   target.prefill(ids[0...-1])
   first = target.step(ids.last).unpack1('L')
   state = target.snapshot
@@ -44,24 +42,23 @@ begin
     row
   end
   abort 'reference ended early, use fewer steps' if inputs[0...-1].any? { |id| Vocab.eog?(vocab,id) }
-  samples = {group:[], mode=>[]}
-  predictions = {group:reference}
-  ([:group,mode,mode,:group]*3).each do |kind|
+  samples = {pair:[], sdot:[]}
+  predictions = {pair:reference}
+  ([:pair,:sdot,:sdot,:pair]*3).each do |kind|
     target.rewind(ids.size,state)
-    device.attention_mode = kind
+    device.force_pair_attention = kind==:pair
     device.trace_reset
     start = clock
     rows = Array.new(steps) { |i| target.step(inputs[i]) }
     wall = (clock-start)*1000/steps
     predictions[kind] ||= rows
     abort "#{kind} diverged on replay" unless rows==predictions[kind]
-    abort 'pair differs from grouped attention' if kind==:pair && rows!=reference
     trace = device.trace_data
     times = attention.map { |indices| indices.sum { |i| trace[i][0] }/1e6/steps }
     samples[kind] << [wall,times.sum,*times]
     puts '%s %.3f ms %.2f tokens/s attention %.3f ms' % [kind,wall,1000/wall,times.sum]
   end
-  matches = reference.zip(predictions.fetch(mode)).map do |ref,row|
+  matches = reference.zip(predictions.fetch(:sdot)).map do |ref,row|
     expected,actual = [ref,row].map { |r| r.unpack('L*').each_slice(2).map(&:first) }
     [expected.first==actual.first ? 1 : 0,(expected & actual).size]
   end
@@ -72,31 +69,29 @@ begin
     puts '%s mean %.3f ms %.2f tokens/s attention %.3f ms (%.3f + %.3f + %.3f)' %
       [kind,wall,1000/wall,elapsed,qk,softmax,attend]
   end
-  if mode==:sdot
-    # The shared attention output buffer retains the last layer's
-    # ungated values. This comparison includes drift from earlier layers.
-    offset = ops.fetch(names.rindex('attend')).last.unpack('L*')[3]*4
-    values = [:group,:sdot].map do |kind|
-      target.rewind(ids.size,state)
-      device.attention_mode = kind
-      target.step(first)
-      [device.read(offset,4096*4),device.read(graph.logits*4,MetalGraph::VOCAB*4)]
-    end
-    values.transpose.each_with_index do |(a,b),i|
-      x,y = a.unpack('e*'),b.unpack('e*')
-      diff = x.each_index.map { |j| (x[j]-y[j]).abs }
-      puts 'first step %s max %.6g RMS %.6g' %
-        [i.zero? ? 'last attention' : 'logits',diff.max,Math.sqrt(diff.sum { |v| v*v }/diff.size)]
-    end
-    # Check prefill drift separately from the timed same-prefix comparison.
-    target.rewind(0,nil)
-    state = nil
-    device.attention_mode = :sdot
-    target.prefill(ids[0...-1])
-    anchor = target.step(ids.last).unpack1('L')
-    matched = steps.times.count { |i| target.step(inputs[i]).unpack1('L')==inputs[i+1] }
-    puts "sdot prefill first token match #{anchor==first}, forced top1 #{matched}/#{steps}"
+  # The shared attention output buffer retains the last layer's
+  # ungated values. This comparison includes drift from earlier layers.
+  offset = ops.fetch(names.rindex('attend')).last.unpack('L*')[3]*4
+  values = [:pair,:sdot].map do |kind|
+    target.rewind(ids.size,state)
+    device.force_pair_attention = kind==:pair
+    target.step(first)
+    [device.read(offset,4096*4),device.read(graph.logits*4,MetalGraph::VOCAB*4)]
   end
+  values.transpose.each_with_index do |(a,b),i|
+    x,y = a.unpack('e*'),b.unpack('e*')
+    diff = x.each_index.map { |j| (x[j]-y[j]).abs }
+    puts 'first step %s max %.6g RMS %.6g' %
+      [i.zero? ? 'last attention' : 'logits',diff.max,Math.sqrt(diff.sum { |v| v*v }/diff.size)]
+  end
+  # Check prefill drift separately from the timed same-prefix comparison.
+  target.rewind(0,nil)
+  state = nil
+  device.force_pair_attention = false
+  target.prefill(ids[0...-1])
+  anchor = target.step(ids.last).unpack1('L')
+  matched = steps.times.count { |i| target.step(inputs[i]).unpack1('L')==inputs[i+1] }
+  puts "sdot prefill first token match #{anchor==first}, forced top1 #{matched}/#{steps}"
 ensure
   target&.close
   Vocab.close(vocab) if vocab
