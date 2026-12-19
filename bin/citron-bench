@@ -332,4 +332,4 @@ if options[:expect]
   puts "Output matches #{options[:expect]}"
 end
 log = %w[verify routes].include?(mode) ? base+'.txt' : base+'.log'
-File.foreach(log) { |line| puts line if line.start_with?('adaptive window:', 'strata prefill timing:', 'prefill GPU ', 'draft GPU ', 'llama.cpp timings','segment ','fetch ') || line.include?('eval time =') || line.match?(/^(first token|decode |speculation +[0-9]|dflash2 +[0-9]|prompt eval \d+ tokens|prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill +\d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }
+File.foreach(log, mode: "rb") { |line| puts line if line.start_with?('adaptive window:', 'strata prefill timing:', 'prefill GPU ', 'draft GPU ', 'llama.cpp timings','segment ','fetch ') || line.include?('eval time =') || line.match?(/^(first token|decode |speculation +[0-9]|dflash2 +[0-9]|prompt eval \d+ tokens|prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill +\d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }
