@@ -1,10 +1,10 @@
 #!/usr/bin/env ruby
-require_relative '../lib/citron/engine/qwen4/rx7900xtx/compute'
+require_relative '../lib/citri/engine/qwen4/rx7900xtx/compute'
 wave32 = ARGV.delete('--wave32')
 sweep = ARGV.delete('--sweep')
 deferred = ARGV.delete('--defer-neighbors')
 abort "usage: #{$0} [--sweep] [--wave32] [--defer-neighbors]" unless ARGV.empty?
-vk = Citron::Engine::Qwen4::RX7900XTX::Compute
+vk = Citri::Engine::Qwen4::RX7900XTX::Compute
 bytes = 512*1024**2
 groups = bytes/65536
 shader = File.expand_path('../build/read_bandwidth.spv',__dir__)

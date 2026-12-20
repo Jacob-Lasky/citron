@@ -1,5 +1,5 @@
 require 'minitest/autorun'
-require_relative '../ext/citron/engine/qwen4/rx7900xtx/workspace-shader'
+require_relative '../ext/citri/engine/qwen4/rx7900xtx/workspace-shader'
 
 class WorkspaceShaderTest < Minitest::Test
   # A loop advances through the first tensor. A conditional can instead
@@ -23,7 +23,7 @@ class WorkspaceShaderTest < Minitest::Test
       %14 = OpIAdd %1 %13 %3
     SPIRV
     defs = shader.scan(/^(%\d+) = (Op\w+)([^\n]*)/).to_h { |id,op,args| [id,[op,*args.split]] }
-    terms = CitronWorkspaceShader.infer_terms(shader, defs, '%106')
+    terms = CitriWorkspaceShader.infer_terms(shader, defs, '%106')
     assert_equal [1,0], terms.fetch('%10')
     assert_equal [0,3], terms.fetch('%14')
   end
@@ -42,14 +42,14 @@ class WorkspaceShaderTest < Minitest::Test
       %10 = OpIAdd %1 %9 %2
     SPIRV
     defs = shader.scan(/^(%\d+) = (Op\w+)([^\n]*)/).to_h { |id,op,args| [id,[op,*args.split]] }
-    terms = CitronWorkspaceShader.infer_terms(shader, defs, '%106')
-    assert_equal [0,CitronWorkspaceShader::OPAQUE], terms.fetch('%10')
+    terms = CitriWorkspaceShader.infer_terms(shader, defs, '%106')
+    assert_equal [0,CitriWorkspaceShader::OPAQUE], terms.fetch('%10')
   end
 
   def test_combining_addresses_marks_repeated_and_subtracted_bases_uncertain
-    assert_equal [3,0], CitronWorkspaceShader.combine('OpIAdd', [[1,0],[2,0]])
-    assert_equal [0,1], CitronWorkspaceShader.combine('OpIAdd', [[1,0],[1,0]])
-    assert_equal [1,2], CitronWorkspaceShader.combine('OpISub', [[1,0],[2,0]])
-    assert_equal [0,3], CitronWorkspaceShader.combine('OpIMul', [[1,0],[2,0]])
+    assert_equal [3,0], CitriWorkspaceShader.combine('OpIAdd', [[1,0],[2,0]])
+    assert_equal [0,1], CitriWorkspaceShader.combine('OpIAdd', [[1,0],[1,0]])
+    assert_equal [1,2], CitriWorkspaceShader.combine('OpISub', [[1,0],[2,0]])
+    assert_equal [0,3], CitriWorkspaceShader.combine('OpIMul', [[1,0],[2,0]])
   end
 end

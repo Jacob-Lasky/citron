@@ -44,7 +44,7 @@ struct Compute {
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 };
 
-void citron_free(Compute *c) {
+void citri_free(Compute *c) {
     if (!c) return;
     if (c->device) {
         vkDeviceWaitIdle(c->device);
@@ -71,7 +71,7 @@ void citron_free(Compute *c) {
     free(c);
 }
 
-void citron_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_mask) {
+void citri_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_mask) {
     c->private_mask = private_mask;
     c->shared_mask = shared_mask;
 }
@@ -104,26 +104,26 @@ static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_
     return rc;
 }
 
-int citron_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values) {
+int citri_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values) {
     return add_pipeline(c, code, length, count, values, 0);
 }
 
-int citron_add_wave32_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values) {
+int citri_add_wave32_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values) {
     return add_pipeline(c, code, length, count, values, 1);
 }
 
-int citron_add_matrix_kernel(Compute *c, const uint32_t *code, size_t length, int single_wave) {
+int citri_add_matrix_kernel(Compute *c, const uint32_t *code, size_t length, int single_wave) {
     uint32_t size = c->wave32 ? 32 : 64;
     return add_pipeline(c, code, length, single_wave ? 1 : 0, &size, 1);
 }
 
-int citron_add_kernel(Compute *c, const uint32_t *code, size_t length) {
-    return citron_add_variant(c, code, length, 0, NULL);
+int citri_add_kernel(Compute *c, const uint32_t *code, size_t length) {
+    return citri_add_variant(c, code, length, 0, NULL);
 }
 
 #define CHECK(call) do { rc = (call); if (rc != VK_SUCCESS) goto fail; } while (0)
 // CPU-written arenas and readback spans live in system memory: the arena is
-// copied to device memory by citron_upload, so staging it in VRAM would hold a
+// copied to device memory by citri_upload, so staging it in VRAM would hold a
 // second copy there while it loads, and the CPU writes cached memory faster.
 static VkResult create_mapped_buffer(Compute *c,uint32_t bytes) {
     VkResult rc;
@@ -157,7 +157,7 @@ fail:
     return rc;
 }
 
-/* Citron's matrix kernels are written for the RDNA3 fragment layout (RDNA4
+/* Citri's matrix kernels are written for the RDNA3 fragment layout (RDNA4
  * lays fragments out differently, #5). Product names identify RDNA3 under any
  * driver; RADV also names the chip (NAVI3x, or GFX11xx for integrated GPUs). */
 static int rdna3(const VkPhysicalDeviceProperties *props) {
@@ -187,7 +187,7 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
         if (!rdna3(&p)) {
             if (index >= 0)
                 snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
-                         "Vulkan GPU %u is %s. Citron requires an RDNA3 Radeon.", i, p.deviceName);
+                         "Vulkan GPU %u is %s. Citri requires an RDNA3 Radeon.", i, p.deviceName);
             continue;
         }
         int rank = strstr(p.deviceName, "7900 XTX") ? 0 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : 2;
@@ -209,7 +209,7 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
     return VK_ERROR_INITIALIZATION_FAILED;
 }
 
-int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
+int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
     device_error[0] = 0;
     Compute *c = calloc(1, sizeof(*c));
     if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -304,7 +304,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     VkPipelineLayoutCreateInfo pl = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1, .pSetLayouts = &c->set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &push};
     CHECK(vkCreatePipelineLayout(c->device, &pl, NULL, &c->layout));
-    CHECK(citron_add_kernel(c, code, length));
+    CHECK(citri_add_kernel(c, code, length));
     VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bindings + (workspace_bytes != 0)};
     VkDescriptorPoolCreateInfo dp = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps};
@@ -348,8 +348,8 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     CHECK(vkAllocateCommandBuffers(c->device, &ca, &c->cmd));
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     CHECK(vkBeginCommandBuffer(c->cmd, &begin));
-    c->profile_mode = getenv("CITRON_PROFILE_PROMPT") ? 1 : 0;
-    const char *width = getenv("CITRON_PROFILE_VERIFY_WIDTH");
+    c->profile_mode = getenv("CITRI_PROFILE_PROMPT") ? 1 : 0;
+    const char *width = getenv("CITRI_PROFILE_VERIFY_WIDTH");
     if (width) {
         // Match Qwen4VerifierGraph::WIDTH_MODES for the recorded windows.
         static const uint8_t modes[] = {2,16,3,17,18,19,4};
@@ -357,7 +357,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         c->profile_mode = modes[width[0] - '2'];
     }
     c->timestamp_ns = timestamps ? props.limits.timestampPeriod : 0;
-    if (timestamps && (profile_decode || getenv("CITRON_PROFILE") || c->profile_mode)) {
+    if (timestamps && (profile_decode || getenv("CITRI_PROFILE") || c->profile_mode)) {
         VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MAX_TIMESTAMPS};
         CHECK(vkCreateQueryPool(c->device, &query, NULL, &c->timers));
@@ -367,13 +367,13 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     *out = c;
     return VK_SUCCESS;
 fail:
-    citron_free(c);
+    citri_free(c);
     return rc;
 }
 
-uint32_t citron_mapped_bytes(Compute *c) { return c->mapped_bytes; }
-void *citron_mapped(Compute *c) { return c->mapped; }
-const char *citron_device_name(Compute *c) { return c->name; }
+uint32_t citri_mapped_bytes(Compute *c) { return c->mapped_bytes; }
+void *citri_mapped(Compute *c) { return c->mapped; }
+const char *citri_device_name(Compute *c) { return c->name; }
 
 static void barrier(Compute *c, VkPipelineStageFlags dst, VkAccessFlags access) {
     VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -381,7 +381,7 @@ static void barrier(Compute *c, VkPipelineStageFlags dst, VkAccessFlags access) 
     vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst, 0, 1, &b, 0, NULL, 0, NULL);
 }
 
-void citron_dispatch(Compute *c, const uint32_t params[4], uint32_t groups) {
+void citri_dispatch(Compute *c, const uint32_t params[4], uint32_t groups) {
     vkCmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->layout, 0, 1, &c->set, 0, NULL);
     vkCmdPushConstants(c->cmd, c->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, params);
     vkCmdDispatch(c->cmd, groups, 1, 1);
@@ -399,17 +399,17 @@ static void record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], 
     if (timed) vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->timers, 2*c->timed_dispatches++ + 1);
 }
 
-void citron_record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth) {
+void citri_record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth) {
     record_grid(c,kernel,params,groups,batch,depth,1);
 }
 
 // The following independent dispatch provides the barrier for both grids.
-void citron_record_grid_unjoined(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth) {
+void citri_record_grid_unjoined(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth) {
     record_grid(c,kernel,params,groups,batch,depth,0);
 }
 
-void citron_record(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups) {
-    citron_record_grid(c, kernel, params, groups, 1, 1);
+void citri_record(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups) {
+    citri_record_grid(c, kernel, params, groups, 1, 1);
 }
 
 static void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkAccessFlags src_access,
@@ -445,7 +445,7 @@ fail:
 
 // Recurrent-depth passes share weights in the owner's buffer. Each pass
 // initializes only its disjoint region for state, parameters, and scratch.
-int citron_upload_region(Compute *c, Compute *owner, uint32_t offset) {
+int citri_upload_region(Compute *c, Compute *owner, uint32_t offset) {
     VkResult rc;
     if (offset >= c->bytes || c->local_buffer) return VK_ERROR_INITIALIZATION_FAILED;
     if (owner) {
@@ -481,11 +481,11 @@ fail:
     return rc;
 }
 
-int citron_upload(Compute *c) { return citron_upload_region(c, NULL, 0); }
+int citri_upload(Compute *c) { return citri_upload_region(c, NULL, 0); }
 
 // Once the device copy is ready, replace the upload allocation with just
 // the host-visible ranges used by the recorded command buffers.
-int citron_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count) {
+int citri_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count) {
     if (!count || !c->local_buffer || c->spans) return VK_ERROR_INITIALIZATION_FAILED;
     TransferSpan *spans=calloc(count,sizeof(*spans));
     if (!spans) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -526,7 +526,7 @@ int citron_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count) {
     return rc;
 }
 
-uint32_t citron_host_table_offset(Compute *c) { return c->host_table_offset; }
+uint32_t citri_host_table_offset(Compute *c) { return c->host_table_offset; }
 
 static uint32_t transfer_offset(Compute *c,uint64_t offset,uint32_t bytes) {
     if (!c->spans) return offset;
@@ -538,14 +538,14 @@ static uint32_t transfer_offset(Compute *c,uint64_t offset,uint32_t bytes) {
     return UINT32_MAX;
 }
 
-void *citron_transfer_address(Compute *c,uint64_t offset,uint32_t bytes) {
+void *citri_transfer_address(Compute *c,uint64_t offset,uint32_t bytes) {
     if (!c->spans && (offset > c->mapped_bytes || bytes > c->mapped_bytes - offset)) return NULL;
     uint32_t host=transfer_offset(c,offset,bytes);
     return host==UINT32_MAX ? NULL : (char *)c->mapped+host;
 }
 
 // Copy one chunk of occupied KV rows between the device and mapped staging.
-int citron_transfer_kv(Compute *c, uint32_t offset, uint32_t scratch, uint32_t n, int upload) {
+int citri_transfer_kv(Compute *c, uint32_t offset, uint32_t scratch, uint32_t n, int upload) {
     uint32_t host = transfer_offset(c, scratch, n);
     if (host == UINT32_MAX || !n || ((n | offset) & 3) ||
         offset > c->bytes || n > c->bytes - offset) return VK_ERROR_INITIALIZATION_FAILED;
@@ -577,7 +577,7 @@ int citron_transfer_kv(Compute *c, uint32_t offset, uint32_t scratch, uint32_t n
 // Upload n input ranges with one barrier on each side, rather than one per
 // range: a run's inputs (tokens, positions, PLE rows, rotary positions...)
 // are recorded together.
-void citron_inputs(Compute *c, const uint64_t *offsets, const uint32_t *bytes, unsigned n) {
+void citri_inputs(Compute *c, const uint64_t *offsets, const uint32_t *bytes, unsigned n) {
     VkBufferCopy local[16], shared[16];
     unsigned nlocal = 0, nshared = 0;
     if (n > 16) { c->invalid_transfer=1; return; }
@@ -599,9 +599,9 @@ void citron_inputs(Compute *c, const uint64_t *offsets, const uint32_t *bytes, u
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 }
 
-void citron_input(Compute *c, uint64_t offset, uint32_t bytes) { citron_inputs(c, &offset, &bytes, 1); }
+void citri_input(Compute *c, uint64_t offset, uint32_t bytes) { citri_inputs(c, &offset, &bytes, 1); }
 
-void citron_output(Compute *c, uint64_t offset, uint32_t bytes) {
+void citri_output(Compute *c, uint64_t offset, uint32_t bytes) {
     uint32_t host=transfer_offset(c,offset,bytes);
     if (host==UINT32_MAX) { c->invalid_transfer=1; return; }
     VkBufferCopy copy = {(uint32_t)offset, host, bytes};
@@ -612,19 +612,19 @@ void citron_output(Compute *c, uint64_t offset, uint32_t bytes) {
                    VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 }
 
-int citron_finish(Compute *c) {
+int citri_finish(Compute *c) {
     if (c->invalid_transfer) return VK_ERROR_INITIALIZATION_FAILED;
     barrier(c, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
     return vkEndCommandBuffer(c->cmd);
 }
 
-int citron_run(Compute *c) {
+int citri_run(Compute *c) {
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &c->cmd};
     VkResult rc = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
     return rc == VK_SUCCESS ? vkQueueWaitIdle(c->queue) : rc;
 }
 
-int citron_last_times(Compute *c, double *ms, uint32_t capacity) {
+int citri_last_times(Compute *c, double *ms, uint32_t capacity) {
     uint64_t ticks[MAX_TIMESTAMPS];
     uint32_t n = c->timed_dispatches;
     if (!n || n > capacity) return 0;
@@ -635,7 +635,7 @@ int citron_last_times(Compute *c, double *ms, uint32_t capacity) {
 }
 
 // Absolute device times in ns: start and end of each timed dispatch.
-int citron_last_ticks(Compute *c, double *ns, uint32_t capacity) {
+int citri_last_ticks(Compute *c, double *ns, uint32_t capacity) {
     uint64_t ticks[MAX_TIMESTAMPS];
     uint32_t n = c->timed_dispatches;
     if (!n || n > capacity) return 0;
@@ -646,7 +646,7 @@ int citron_last_ticks(Compute *c, double *ns, uint32_t capacity) {
 }
 
 // Bind another arena on the same device for read-only shader access.
-int citron_bind_shared_buffer(Compute *dst, uint32_t binding, Compute *src) {
+int citri_bind_shared_buffer(Compute *dst, uint32_t binding, Compute *src) {
     if (binding < (dst->host_table_bytes ? 2u : 1u) || binding >= dst->bindings ||
         dst->device != src->device || !src->local_buffer) return VK_ERROR_INITIALIZATION_FAILED;
     VkDescriptorBufferInfo db = {src->local_buffer, 0, src->bytes};
@@ -656,7 +656,7 @@ int citron_bind_shared_buffer(Compute *dst, uint32_t binding, Compute *src) {
     return VK_SUCCESS;
 }
 
-void citron_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, uint32_t bytes) {
+void citri_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, uint32_t bytes) {
     memory_barrier(dst->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                    VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -686,7 +686,7 @@ void citron_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, ui
 }
 
 // Record a second schedule against the same resident weights and recurrent state.
-int citron_begin_prompt(Compute *c) {
+int citri_begin_prompt(Compute *c) {
     c->decode_cmd = c->cmd;
     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
@@ -702,7 +702,7 @@ int citron_begin_prompt(Compute *c) {
 
 // Extra reusable schedules share the resident arena (verification widths and
 // state copies). Each chain submission selects the same slot in every group.
-int citron_begin_extra(Compute *c, unsigned slot) {
+int citri_begin_extra(Compute *c, unsigned slot) {
     if (slot >= EXTRA_COMMANDS || c->extra[slot]) return VK_ERROR_INITIALIZATION_FAILED;
     if (!c->decode_cmd) c->decode_cmd = c->cmd;
     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -719,7 +719,7 @@ int citron_begin_extra(Compute *c, unsigned slot) {
 }
 
 // The verifier copies disjoint live/saved state ranges under one dependency.
-void citron_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count) {
+void citri_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count) {
     if (!count) return;
     memory_barrier(c->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -750,14 +750,14 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
     return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;
 }
 
-int citron_run_chain(Compute **groups, uint32_t count, int mode) {
+int citri_run_chain(Compute **groups, uint32_t count, int mode) {
     uint32_t step[] = {count,(uint32_t)mode};
     return run_sequence(groups,count,step,1);
 }
 
 // Feature injection writes committed K/V. Queue it immediately before the
 // forecast, so the CPU only waits for the completed candidate lattice.
-int citron_run_draft(Compute *c, uint32_t inject_mode) {
+int citri_run_draft(Compute *c, uint32_t inject_mode) {
     if (inject_mode!=2 && inject_mode!=3) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[]={1,inject_mode,1,0};
     return run_sequence(&c,1,steps,2);
@@ -765,7 +765,7 @@ int citron_run_draft(Compute *c, uint32_t inject_mode) {
 
 // Prefix restoration is optional and belongs to the next target read. The
 // selected experts themselves are discovered entirely inside the FFN shaders.
-int citron_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint) {
+int citri_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint) {
     if (count < 2 || restore < -1 || (restore > 13 && restore != 24)) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[6], n = 0, trunk = count-1;
     if (restore >= 0) { steps[2*n] = trunk; steps[2*n+1] = (uint32_t)restore; ++n; }

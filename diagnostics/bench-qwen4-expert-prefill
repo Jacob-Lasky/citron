@@ -1,12 +1,12 @@
 #!/usr/bin/env ruby
 require 'digest'
 require 'tmpdir'
-require_relative '../lib/citron/engine/qwen4/rx7900xtx/qwen4'
-require_relative '../lib/citron/engine/qwen4/rx7900xtx/native'
+require_relative '../lib/citri/engine/qwen4/rx7900xtx/qwen4'
+require_relative '../lib/citri/engine/qwen4/rx7900xtx/native'
 
 # Capture exactly what the gate/up shader consumes before the next operation
 # reuses either input buffer. Only the prefix ending at block 7 needs to run.
-class RoutingCapture < Citron::Engine::Qwen4::RX7900XTX::Qwen4
+class RoutingCapture < Citri::Engine::Qwen4::RX7900XTX::Qwen4
   attr_reader :ranges
 
   def extra_transfer_ranges
@@ -23,14 +23,14 @@ class RoutingCapture < Citron::Engine::Qwen4::RX7900XTX::Qwen4
 
   def record_grid(ctx,kernel,params,groups,batch)
     if params.equal?(@capture_params)
-      @ranges.each { |addr,words| Citron::Engine::Qwen4::RX7900XTX::Compute.output(ctx,addr*4,words*4) }
+      @ranges.each { |addr,words| Citri::Engine::Qwen4::RX7900XTX::Compute.output(ctx,addr*4,words*4) }
     end
     super
   end
 end
 
 def capture(model, tokens)
-  embedding = Citron::Engine::Qwen4::RX7900XTX::Qwen4Embedding.new(model)
+  embedding = Citri::Engine::Qwen4::RX7900XTX::Qwen4Embedding.new(model)
   a,b = [0,4].map { |i| RoutingCapture.new(model,i...i+4,65536,batch:256) }
   captured = [String.new(encoding:Encoding::BINARY),String.new(encoding:Encoding::BINARY)]
   a.run(resident:true,readback:false) do |ctx_a,mem_a,device|
@@ -45,7 +45,7 @@ def capture(model, tokens)
           mem[graph.position*4,positions.bytesize] = positions
           mem[graph.ple_input*4,ple.bytesize] = ple if graph.ple_input
         end
-        Citron::Engine::Qwen4::RX7900XTX::Compute.check(Citron::Engine::Qwen4::RX7900XTX::Compute.run_chain(chain,2,1))
+        Citri::Engine::Qwen4::RX7900XTX::Compute.check(Citri::Engine::Qwen4::RX7900XTX::Compute.run_chain(chain,2,1))
         b.ranges.each_with_index { |(addr,words),j| captured[j] << mem_b[addr*4,words*4] }
       end
     end
@@ -84,14 +84,14 @@ def ordered_jobs(ids, used, experts, chunk, tile, segmented)
 end
 
 def replay(model, ids, input, chunk, tile, shader, rows_per_cluster: 1, segmented: false, lanes: 128, wave32: false)
-  vk = Citron::Engine::Qwen4::RX7900XTX::Compute
+  vk = Citri::Engine::Qwen4::RX7900XTX::Compute
   gate,up = %w[gate up].map { |name| model.tensors.fetch("blk.7.ffn_#{name}_exps.weight") }
   raise 'expected matching IQ3_S experts' unless [gate,up].all? { |t| t.type == 'IQ3_S' && t.dims == gate.dims }
   cols,rows,experts = gate.dims
   used = model.metadata.fetch('qwen4exp.expert_used_count')
   order,grids = ordered_jobs(ids,used,experts,chunk,tile,segmented)
   tables = File.binread('build/iq-tables.bin')
-  stride = Citron::Engine::Qwen4::RX7900XTX::Weights.row_size(gate)*rows/4
+  stride = Citri::Engine::Qwen4::RX7900XTX::Weights.row_size(gate)*rows/4
   xi = tables.bytesize/4
   idbase = xi+input.bytesize/4
   w0 = idbase+ids.size
@@ -101,14 +101,14 @@ def replay(model, ids, input, chunk, tile, shader, rows_per_cluster: 1, segmente
   output_bytes = ids.size*rows*4
   vk.open(output*4+output_bytes,'build/prepare.spv') do |ctx,mem|
     raise 'expected RX 7900 XTX' unless vk.device_name(ctx).to_s.include?('7900 XTX')
-    format = Citron::Engine::Qwen4::RX7900XTX::Qwen4::TILES.fetch(gate.type).first
+    format = Citri::Engine::Qwen4::RX7900XTX::Qwen4::TILES.fetch(gate.type).first
     add = wave32 ? :add_wave32_variant : :add_variant
     vk.check(vk.public_send(add,ctx,shader,shader.bytesize,2,[256+format,format].pack('L2')))
     [[0,tables],[xi,input],[idbase,ids.pack('L*')],[index,order.pack('L*')]].each do |addr,data|
       mem[addr*4,data.bytesize] = data
     end
     File.open(model.path,'rb') do |io|
-      [[gate,w0],[up,w1]].each { |t,addr| Citron::Engine::Qwen4::RX7900XTX::Weights.load(io,t,mem+addr*4,false,tile_words: :compact) }
+      [[gate,w0],[up,w1]].each { |t,addr| Citri::Engine::Qwen4::RX7900XTX::Weights.load(io,t,mem+addr*4,false,tile_words: :compact) }
     end
     vk.check(vk.upload(ctx))
     grids.each do |start,n|
@@ -133,12 +133,12 @@ end
 # Each timed dispatch reads one token's selected experts, with a separate
 # 256 MiB cache sweep beforehand. All weights are in their inference layout.
 def fetch_experts(model, ids, shader, threads)
-  vk = Citron::Engine::Qwen4::RX7900XTX::Compute
+  vk = Citri::Engine::Qwen4::RX7900XTX::Compute
   tensors = %w[gate up down].map { |name| model.tensors.fetch("blk.7.ffn_#{name}_exps.weight") }
-  bytes = Citron::Engine::Qwen4::RX7900XTX::Weights.row_size(tensors.first)*tensors.first.dims[1]
+  bytes = Citri::Engine::Qwen4::RX7900XTX::Weights.row_size(tensors.first)*tensors.first.dims[1]
   experts = tensors.first.dims.last
   raise 'expected equal compact expert strides divisible by 4 KiB' unless bytes%4096==0 && tensors.all? { |t|
-    Citron::Engine::Qwen4::RX7900XTX::Weights.row_size(t)*t.dims[1]==bytes && t.dims.last==experts && Citron::Engine::Qwen4::RX7900XTX::Qwen4::TILES.fetch(t.type).last==:compact
+    Citri::Engine::Qwen4::RX7900XTX::Weights.row_size(t)*t.dims[1]==bytes && t.dims.last==experts && Citri::Engine::Qwen4::RX7900XTX::Qwen4::TILES.fetch(t.type).last==:compact
   }
   random = Random.new(42)
   rows = ids.each_slice(8).to_a.sample(16,random:random)
@@ -172,7 +172,7 @@ def fetch_experts(model, ids, shader, threads)
     (0...sweep).step(chunk.bytesize) { |offset| mem[offset,chunk.bytesize] = chunk }
     mem[route_base,rows.size*32] = rows.flatten.pack('L*')
     File.open(model.path,'rb') do |io|
-      tensors.zip(bases).each { |t,base| Citron::Engine::Qwen4::RX7900XTX::Weights.load(io,t,mem+base,false,tile_words: :compact) }
+      tensors.zip(bases).each { |t,base| Citri::Engine::Qwen4::RX7900XTX::Weights.load(io,t,mem+base,false,tile_words: :compact) }
     end
     sums = rows.flatten.uniq.to_h do |id|
       [id,bases.sum { |base| mem[base+id*bytes,bytes].unpack('L<*').sum }]
@@ -219,20 +219,20 @@ end
 
 fetch = ARGV.delete('--fetch')
 read_sweep = ARGV.delete('--read-sweep')
-threads = Integer(ENV.fetch('CITRON_FETCH_THREADS',64))
+threads = Integer(ENV.fetch('CITRI_FETCH_THREADS',64))
 abort 'fetch workgroups support 64 or 512 threads' unless [64,512].include?(threads)
 abort "usage: #{$0} MODEL.gguf PROMPT.txt [--read-sweep | --fetch]" unless ARGV.size == 2 && !(read_sweep && fetch)
-model = Citron::Engine::Qwen4::RX7900XTX::GGUF.new(File.expand_path(ARGV[0]))
-vocab = Citron::Engine::Qwen4::RX7900XTX::Vocab.open(model.path)
+model = Citri::Engine::Qwen4::RX7900XTX::GGUF.new(File.expand_path(ARGV[0]))
+vocab = Citri::Engine::Qwen4::RX7900XTX::Vocab.open(model.path)
 begin
-  tokens = Citron::Engine::Qwen4::RX7900XTX::Vocab.tokens(vocab,File.binread(ARGV[1])).first(8192)
+  tokens = Citri::Engine::Qwen4::RX7900XTX::Vocab.tokens(vocab,File.binread(ARGV[1])).first(8192)
 ensure
-  Citron::Engine::Qwen4::RX7900XTX::Vocab.close(vocab)
+  Citri::Engine::Qwen4::RX7900XTX::Vocab.close(vocab)
 end
 abort 'expected at least 8192 prompt tokens' unless tokens.size == 8192
 Dir.chdir(File.expand_path('..',__dir__))
 ids,input = capture(model,tokens)
-ENV['CITRON_PROFILE'] = '1'
+ENV['CITRI_PROFILE'] = '1'
 Dir.mktmpdir do |dir|
   if fetch
     spv = File.join(dir,'fetch.spv')

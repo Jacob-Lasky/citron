@@ -54,7 +54,7 @@ int main(int argc, char **argv) {
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
     ggml_backend_dev_t devices[2] = {};
-    if (std::getenv("CITRON_REFERENCE_VULKAN")) {
+    if (std::getenv("CITRI_REFERENCE_VULKAN")) {
         ggml_backend_load_all();
         devices[0] = ggml_backend_dev_by_name("Vulkan0");
         if (!devices[0] || !std::strstr(ggml_backend_dev_description(devices[0]), "7900 XTX")) {

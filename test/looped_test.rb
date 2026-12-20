@@ -1,9 +1,9 @@
 require 'minitest/autorun'
-require_relative '../lib/citron/engine/qwen4/rx7900xtx/qwen4_verifier'
+require_relative '../lib/citri/engine/qwen4/rx7900xtx/qwen4_verifier'
 
 class LoopedTest < Minitest::Test
   # Exercise the production schedule without loading model weights or a GPU.
-  class Group < Citron::Engine::Qwen4::RX7900XTX::Qwen4VerifierGraph
+  class Group < Citri::Engine::Qwen4::RX7900XTX::Qwen4VerifierGraph
     attr_reader :layers, :owner, :start, :pass, :reference, :storage_bytes, :taps
 
     def initialize(_model, layers, _capacity, start:0, owner:nil, pass:0, taps:, **options)

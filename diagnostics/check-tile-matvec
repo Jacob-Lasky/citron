@@ -1,16 +1,16 @@
 #!/usr/bin/env ruby
-require_relative '../lib/citron/engine/qwen4/rx7900xtx/qwen4'
+require_relative '../lib/citri/engine/qwen4/rx7900xtx/qwen4'
 
 abort "usage: #{$0} MODEL.gguf" unless ARGV.size == 1
-model = Citron::Engine::Qwen4::RX7900XTX::GGUF.new(ARGV.first)
+model = Citri::Engine::Qwen4::RX7900XTX::GGUF.new(ARGV.first)
 build = File.expand_path('../build', __dir__)
-vk = Citron::Engine::Qwen4::RX7900XTX::Compute
-weights = Citron::Engine::Qwen4::RX7900XTX::Weights
+vk = Citri::Engine::Qwen4::RX7900XTX::Compute
+weights = Citri::Engine::Qwen4::RX7900XTX::Weights
 tables = File.binread(File.join(build, 'iq-tables.bin'))
 rng = Random.new(42)
 File.open(model.path, 'rb') do |io|
   abort 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
-  Citron::Engine::Qwen4::RX7900XTX::Qwen4::TILES.each do |type, (format, words)|
+  Citri::Engine::Qwen4::RX7900XTX::Qwen4::TILES.each do |type, (format, words)|
     t = model.tensors.values.find { |v| v.type == type && v.dims.size == 2 && v.dims[0] % 256 == 0 && v.dims[1] >= 4 }
     unless t
       t = model.tensors.values.find { |v| v.type == type && v.dims.size == 3 }
@@ -18,7 +18,7 @@ File.open(model.path, 'rb') do |io|
     end
     cols = t.dims.first
     rows = [t.dims[1] / 4 * 4, 64].min
-    type_id = Citron::Engine::Qwen4::RX7900XTX::GGUF::TYPES.index(type)
+    type_id = Citri::Engine::Qwen4::RX7900XTX::GGUF::TYPES.index(type)
     stride = weights.row_size(t)
     raw = io.pread(stride * rows, t.offset)
     input = Array.new(cols) { rng.rand * 2 - 1 }.pack('e*')
@@ -78,13 +78,13 @@ if t
   matrix = scalar + rows*tokens
   vk.open((matrix+rows*tokens)*4, File.join(build,'prepare.spv')) do |ctx,arena|
     code = File.binread(File.join(build,'qwen4_projection_prompt.spv'))
-    format = Citron::Engine::Qwen4::RX7900XTX::Qwen4::TILES.fetch(t.type).first
+    format = Citri::Engine::Qwen4::RX7900XTX::Qwen4::TILES.fetch(t.type).first
     vk.check(vk.add_variant(ctx,code,code.size,2,[format,0].pack('L2')))
     code = File.binread(File.join(build,'qwen4_iq4_matrix_prompt.spv'))
     vk.check(vk.add_matrix_kernel(ctx,code,code.size,0))
 
     raw = File.open(model.path,'rb') { |io| io.pread(rows*weights.row_size(t),t.offset) }
-    type_id = Citron::Engine::Qwen4::RX7900XTX::GGUF::TYPES.index(t.type)
+    type_id = Citri::Engine::Qwen4::RX7900XTX::GGUF::TYPES.index(t.type)
     abort 'invalid IQ4_XS tile' unless weights.compact_tiles(type_id,raw,arena+weight*4,cols,rows).zero?
     inputs = Array.new(tokens*blocks) do
       codes = rng.bytes(32)
@@ -122,7 +122,7 @@ if t&.type == 'Q8_0' && t.dims == [8192,260]
       vk.check(vk.add_kernel(ctx,code,code.bytesize))
     end
     raw = File.open(model.path,'rb') { |io| io.pread(weights.row_size(t)*rows,t.offset) }
-    type = Citron::Engine::Qwen4::RX7900XTX::GGUF::TYPES.index(t.type)
+    type = Citri::Engine::Qwen4::RX7900XTX::GGUF::TYPES.index(t.type)
     abort 'invalid mixer Q8 tile' unless weights.compact_tiles(type,raw,arena,8192,rows).zero?
     inputs = Array.new(tokens*blocks) do |i|
       codes = rng.bytes(32)
@@ -152,7 +152,7 @@ end
 tensors = model.tensors.values.select do |tensor|
   tensor.name.start_with?('blk.') && tensor.dims.size == 2 &&
     [2048, 4096].include?(tensor.dims.first) && tensor.dims.last >= 2048 &&
-    Citron::Engine::Qwen4::RX7900XTX::Qwen4::BACKBONE_MATRIX_FORMATS.include?(Citron::Engine::Qwen4::RX7900XTX::Qwen4::TILES.dig(tensor.type, 0))
+    Citri::Engine::Qwen4::RX7900XTX::Qwen4::BACKBONE_MATRIX_FORMATS.include?(Citri::Engine::Qwen4::RX7900XTX::Qwen4::TILES.dig(tensor.type, 0))
 end
 tensors.uniq { |t| [t.type, t.dims.first] }.each do |tensor|
   cols = tensor.dims.first
@@ -161,7 +161,7 @@ tensors.uniq { |t| [t.type, t.dims.first] }.each do |tensor|
   qx = weight_bytes / 4
   reference = qx + tokens * (cols / 32) * 10
   matrix = reference + tokens * rows
-  format = Citron::Engine::Qwen4::RX7900XTX::Qwen4::TILES.fetch(tensor.type).first
+  format = Citri::Engine::Qwen4::RX7900XTX::Qwen4::TILES.fetch(tensor.type).first
   vk.open((matrix + tokens * rows) * 4, File.join(build, 'prepare.spv')) do |ctx, arena|
     packed = File.binread(File.join(build, 'qwen4_projection_prompt.spv'))
     tiled = File.binread(File.join(build, 'qwen4_backbone_wmma.spv'))
@@ -169,7 +169,7 @@ tensors.uniq { |t| [t.type, t.dims.first] }.each do |tensor|
     vk.check(vk.add_variant(ctx, packed, packed.bytesize, 2, variant))
     vk.check(vk.add_wave32_variant(ctx, tiled, tiled.bytesize, 2, variant))
     raw = File.open(model.path, 'rb') { |io| io.pread(weight_bytes, tensor.offset) }
-    type = Citron::Engine::Qwen4::RX7900XTX::GGUF::TYPES.index(tensor.type)
+    type = Citri::Engine::Qwen4::RX7900XTX::GGUF::TYPES.index(tensor.type)
     abort 'invalid backbone weight tile' unless weights.compact_tiles(type, raw, arena, cols, rows).zero?
     inputs = Array.new(tokens * (cols / 32)) do |i|
       codes = rng.bytes(32)

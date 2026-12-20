@@ -1,8 +1,8 @@
 #!/usr/bin/env ruby
 require 'tempfile'
-require_relative '../lib/citron/engine/qwen4/rx7900xtx/weights'
+require_relative '../lib/citri/engine/qwen4/rx7900xtx/weights'
 abort "usage: #{$0} DRAFT.gguf TARGET-first-shard.gguf OUTPUT.gguf" unless ARGV.size == 3
-draft,target = ARGV.first(2).map { |f| Citron::Engine::Qwen4::RX7900XTX::GGUF.new(f) }
+draft,target = ARGV.first(2).map { |f| Citri::Engine::Qwen4::RX7900XTX::GGUF.new(f) }
 abort 'expected a DFlash draft and Qwen4 target' unless draft.metadata['general.architecture']=='dflash' && target.metadata['general.architecture']=='qwen4exp'
 out = File.expand_path(ARGV.last)
 abort 'output would replace an input model' if ARGV.first(2).any? { |f| File.expand_path(f)==out }
@@ -12,7 +12,7 @@ payload = File.size(draft.path)-draft.data_offset
 extras = %w[token_embd.weight output.weight].map do |name|
   abort "#{name} already present in the draft" if draft.tensors.key?(name)
   t = target.tensors.fetch(name)
-  len = Citron::Engine::Qwen4::RX7900XTX::Weights.row_size(t)*t.dims.drop(1).reduce(:*)
+  len = Citri::Engine::Qwen4::RX7900XTX::Weights.row_size(t)*t.dims.drop(1).reduce(:*)
   offset = payload+pad.call(payload)
   payload = offset+len
   [t,offset,len]
@@ -25,7 +25,7 @@ Tempfile.create(['dflash','.gguf'],File.dirname(out)) do |file|
   file.seek(0,IO::SEEK_END)
   extras.each do |t,offset,_|
     file.write([t.name.bytesize].pack('Q<')+t.name+[t.dims.size].pack('L<')+t.dims.pack('Q<*')+
-               [Citron::Engine::Qwen4::RX7900XTX::GGUF::TYPES.index(t.type),offset].pack('L<Q<'))
+               [Citri::Engine::Qwen4::RX7900XTX::GGUF::TYPES.index(t.type),offset].pack('L<Q<'))
   end
   file.write("\0"*pad.call(file.pos))
   base = file.pos

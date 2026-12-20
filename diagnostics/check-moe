@@ -2,12 +2,12 @@
 require_relative 'qwen4_ffn'
 
 abort "usage: #{$0} QWEN4_FIRST_SHARD.gguf REFERENCE_DIR" unless ARGV.size == 2
-model = Citron::Engine::Qwen4::RX7900XTX::GGUF.new(ARGV[0])
+model = Citri::Engine::Qwen4::RX7900XTX::GGUF.new(ARGV[0])
 inputs = Dir.glob(File.join(ARGV[1], '*-hc_mixed-0.bin')).sort
 abort 'missing reference captures' if inputs.empty?
 used = model.metadata.fetch('qwen4exp.expert_used_count')
 [[used, false], [used/2, false], [used, true]].each do |group, full|
-  graph = Citron::Engine::Qwen4::RX7900XTX::Qwen4FFN.new(model, group, full: full)
+  graph = Citri::Engine::Qwen4::RX7900XTX::Qwen4FFN.new(model, group, full: full)
   graph.run do |ctx, arena, name|
     puts "#{name} / #{group} experts per dispatch / #{full ? 'router + routed + shared' : 'captured routing'}"
     times = []
@@ -25,7 +25,7 @@ used = model.metadata.fetch('qwen4exp.expert_used_count')
         arena[graph.ids*4, used*4] = ids
         arena[graph.routing*4, used*4] = weights
       end
-      Citron::Engine::Qwen4::RX7900XTX::Compute.check(Citron::Engine::Qwen4::RX7900XTX::Compute.run(ctx))
+      Citri::Engine::Qwen4::RX7900XTX::Compute.check(Citri::Engine::Qwen4::RX7900XTX::Compute.run(ctx))
       if full
         abort 'router selected different experts' unless arena[graph.ids*4, used*4] == ids
         actual = arena[graph.routing*4, used*4].unpack('e*')
@@ -39,7 +39,7 @@ used = model.metadata.fetch('qwen4exp.expert_used_count')
       abort 'expert output mismatch' unless error < 0.05
       15.times do
         start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        Citron::Engine::Qwen4::RX7900XTX::Compute.check(Citron::Engine::Qwen4::RX7900XTX::Compute.run(ctx))
+        Citri::Engine::Qwen4::RX7900XTX::Compute.check(Citri::Engine::Qwen4::RX7900XTX::Compute.run(ctx))
         times << 1000 * (Process.clock_gettime(Process::CLOCK_MONOTONIC) - start)
       end
     end

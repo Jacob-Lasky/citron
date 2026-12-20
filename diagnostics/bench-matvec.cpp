@@ -1,4 +1,4 @@
-// Compare Citron's submit-to-completion latency with a single GGML Vulkan
+// Compare Citri's submit-to-completion latency with a single GGML Vulkan
 // MUL_MAT graph using the same packed matrix and the same float32 input.
 #include "ggml-alloc.h"
 #include "ggml-backend.h"

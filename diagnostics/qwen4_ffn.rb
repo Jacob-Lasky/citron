@@ -1,7 +1,7 @@
-require_relative '../lib/citron/engine/qwen4/rx7900xtx/weights'
-require_relative '../lib/citron/engine/qwen4/rx7900xtx/compute'
+require_relative '../lib/citri/engine/qwen4/rx7900xtx/weights'
+require_relative '../lib/citri/engine/qwen4/rx7900xtx/compute'
 
-module Citron
+module Citri
   # The first Qwen4 block has IQ2_XXS gate/up and IQ3_S down projections.
   # Record either the routed experts alone or the full FFN with a live router.
   class Qwen4FFN

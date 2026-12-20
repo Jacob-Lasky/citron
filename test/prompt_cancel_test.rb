@@ -1,10 +1,10 @@
 require 'minitest/autorun'
-require_relative '../lib/citron/engine/qwen4/rx7900xtx/prompt_cache'
+require_relative '../lib/citri/engine/qwen4/rx7900xtx/prompt_cache'
 
-# Sessions, parking and the spill file are tested with the citron gem; this
+# Sessions, parking and the spill file are tested with the citri gem; this
 # covers what the Qwen4 cache adds to them.
 class PromptCancelTest < Minitest::Test
-  Q = Citron::Engine::Qwen4::RX7900XTX
+  Q = Citri::Engine::Qwen4::RX7900XTX
 
   class Target
     attr_reader :tokens
@@ -43,8 +43,8 @@ class PromptCancelTest < Minitest::Test
     c.instance_variable_set(:@drafter,draft)
     timings = Object.new
     def timings.start_prompt(*) = nil
-    def timings.advance_prompt(*) = raise(Citron::Cancelled)
-    assert_raises(Citron::Cancelled) do
+    def timings.advance_prompt(*) = raise(Citri::Cancelled)
+    assert_raises(Citri::Cancelled) do
       c.generate([1,2,3],0,sampling:Q::Sampling.new,seed:1,reuse:true,timings:timings)
     end
     assert_same target,c.instance_variable_get(:@target)

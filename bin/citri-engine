@@ -1,0 +1,68 @@
+#!/usr/bin/env ruby
+require 'optparse'
+
+require_relative '../lib/citri/engine/qwen4/rx7900xtx/sampling'
+
+Q = Citri::Engine::Qwen4::RX7900XTX
+
+model = nil
+limit = nil
+context_size = 262_144
+gpu_index = nil
+draft = nil
+langfix = false
+looped = nil
+generation_options = {}
+request_defaults = {}
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: citri-engine --model PATH [options] < PROMPT.txt\n\n" \
+                "One-shot generation with timings, for benchmarks and profiling. To serve, use citri -e Qwen4/RX7900XTX."
+  opts.on('--model PATH', 'Target GGUF (first shard, required)') { |path| model = path }
+  opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size = n }
+  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)') do |index|
+    raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
+    gpu_index = index
+  end
+  opts.on('--looped FILE', 'Use the three-pass Qwen4 adapter (.safetensors, default off)') { |file| looped = file }
+  opts.on('--langfix', 'Apply LangFix v4 to answer tokens (default off)') { langfix = true }
+  opts.on('--draft FILE', 'Use a Q8 DFlash2 drafter (default off)') { |file| draft = file }
+  opts.separator ''
+  opts.separator 'Generation settings'
+  opts.on('--max-output-tokens N', Integer, 'Output token cap (default remaining context)') { |n| limit = n }
+  opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft)') { |v| request_defaults[:seed] = v }
+  opts.on('--reasoning LEVEL', Q::Sampling::EFFORTS, "Qwen4 effort: off, low, high, xhigh (default #{Q::Sampling::DEFAULT_EFFORT})") { |v| request_defaults[:reasoning] = v }
+  opts.on('--temperature N', Float, 'Sampling temperature (default 1.0, or 0.7 with reasoning off; 0 for greedy)') { |v| request_defaults[:temperature] = v }
+  opts.on('--reasoning-temperature N', Float, 'Temperature during reasoning (defaults to --temperature)') { |v| request_defaults[:reasoning_temperature] = v }
+  opts.on('--top-p P', Float, 'Nucleus probability (default 0.95, or 0.80 with reasoning off)') { |v| request_defaults[:top_p] = v }
+  opts.on('--top-k K', Integer, 'Candidate count from 1 to 64 (default 20)') { |v| request_defaults[:top_k] = v }
+  opts.on('--min-p P', Float, 'Minimum probability relative to the most likely token (default 0)') { |v| request_defaults[:min_p] = v }
+  opts.on('--presence-penalty N', Float, 'Presence penalty for recent tokens (default 0, or 1.5 with reasoning off)') { |v| request_defaults[:presence_penalty] = v }
+  opts.on('--repetition-penalty N', '--repetition-penaly N', Float, 'Repetition penalty for recent tokens (default 1)') { |v| request_defaults[:repetition_penalty] = v }
+
+  opts.separator ''
+  opts.separator 'Stdin generation options'
+  opts.on('--prefill-batch N', Integer, 'Prompt batch width (default automatic)') { |v| generation_options[:prefill_batch] = v }
+  opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| generation_options[:dflash2_confidence] = v }
+  opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2, 4 or 8 (default 8)') { |v| generation_options[:dflash2_width] = v }
+  opts.on('--[no-]dflash2-adaptive', 'Adaptive verification (default on for greedy, off for sampling)') { |v| generation_options[:dflash2_adaptive] = v }
+  opts.on('--raw-prompt', 'Complete stdin verbatim (default off, preformatted chat prompts are preserved)') { generation_options[:raw_prompt] = true }
+end
+begin
+  parser.parse!
+rescue OptionParser::ParseError, ArgumentError => e
+  abort "#{e.message}\n#{parser}"
+end
+abort "missing required option: --model PATH\n#{parser}" unless model
+abort parser.to_s unless ARGV.empty?
+abort '--max-output-tokens must be positive' if limit && !limit.positive?
+abort '--context-size must be positive' unless context_size.positive?
+
+begin
+  require_relative '../lib/citri/engine/qwen4/rx7900xtx/generation'
+  Q::Generation.run(model, $stdin.binmode, limit, context_size: context_size, gpu_index: gpu_index,
+                    draft: draft, looped: looped, langfix: langfix, **request_defaults, **generation_options)
+rescue Interrupt
+  exit 130
+rescue ArgumentError, SystemCallError => e
+  abort e.message
+end

@@ -1,8 +1,8 @@
 #!/usr/bin/env ruby
-require_relative '../lib/citron/engine/qwen4/rx7900xtx/compute'
+require_relative '../lib/citri/engine/qwen4/rx7900xtx/compute'
 
 # Independent cutoff, tie, boundary and partial-pool checks for Qwen4's GPU selector.
-vk = Citron::Engine::Qwen4::RX7900XTX::Compute
+vk = Citri::Engine::Qwen4::RX7900XTX::Compute
 keep = 512
 rng = Random.new(17)
 scores = Array.new(13301) { rng.rand(1500).to_f }

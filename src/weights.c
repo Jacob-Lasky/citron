@@ -6,7 +6,7 @@
 #include "weights.h"
 
 // Store 32 blocks of 32 weights as sixteen planes of packed FP16 pairs.
-void citron_bf16_planes(const ggml_bf16_t *src, ggml_fp16_t *dest, size_t count) {
+void citri_bf16_planes(const ggml_bf16_t *src, ggml_fp16_t *dest, size_t count) {
     float block[1024];
     ggml_fp16_t half[1024];
     for (size_t i = 0; i < count; i += 1024) {
@@ -19,13 +19,13 @@ void citron_bf16_planes(const ggml_bf16_t *src, ggml_fp16_t *dest, size_t count)
 }
 
 // File-backed embedding rows share the OS page cache with the model loader.
-void *citron_map_weights(int fd, size_t bytes) {
+void *citri_map_weights(int fd, size_t bytes) {
     void *base = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
     return base == MAP_FAILED ? NULL : base;
 }
-void citron_unmap_weights(void *base, size_t bytes) { munmap(base, bytes); }
+void citri_unmap_weights(void *base, size_t bytes) { munmap(base, bytes); }
 
-int citron_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
+int citri_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
                    const uint32_t *ids, int count, int copies, float *out, int prefetch) {
     ggml_to_float_t decode = ggml_get_type_traits(type)->to_float;
     if (!decode && type != GGML_TYPE_F32) return -1;
@@ -56,7 +56,7 @@ int citron_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
 
 // Construct the per-ngram indices directly in the format consumed by gather.
 // Unsigned arithmetic implements the model's modulo-2^64 hash.
-void citron_ple_rows(const uint32_t *ids, size_t count, uint32_t *history, size_t depth,
+void citri_ple_rows(const uint32_t *ids, size_t count, uint32_t *history, size_t depth,
                  const uint64_t *multipliers, const uint32_t *offsets, const uint32_t *sizes,
                  size_t per_gram, uint32_t eos, uint32_t *rows) {
     for (size_t t = 0; t < count; t++) {

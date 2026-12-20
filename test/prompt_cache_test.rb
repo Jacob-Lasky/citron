@@ -1,6 +1,6 @@
 require 'minitest/autorun'
 require 'minitest/mock'
-require_relative '../lib/citron/engine/qwen4/rx7900xtx/prompt_cache'
+require_relative '../lib/citri/engine/qwen4/rx7900xtx/prompt_cache'
 
 class PromptCacheTest < Minitest::Test
   # Model the distinction between position-indexed attention rows and recurrent
@@ -35,7 +35,7 @@ class PromptCacheTest < Minitest::Test
   end
 
   def setup
-    @sampling = Citron::Engine::Qwen4::RX7900XTX::Sampling.new
+    @sampling = Citri::Engine::Qwen4::RX7900XTX::Sampling.new
   end
 
   def test_wide_prefill_uses_expert_geometry_not_display_name
@@ -44,18 +44,18 @@ class PromptCacheTest < Minitest::Test
     tensor = Struct.new(:type)
     model = Struct.new(:metadata,:tensors).new(meta, {'blk.0.ffn_gate_exps.weight'=>tensor.new('IQ2_XXS'),
                                                      'blk.0.ffn_down_exps.weight'=>tensor.new('IQ3_S')})
-    assert_equal 768, Citron::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(32767,model:model)
-    assert_equal 4096, Citron::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(32768,model:model)
-    assert_equal 4096, Citron::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(262144,model:model,verifier:true)
-    assert_equal 128, Citron::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(65536,model:model,looped:true)
+    assert_equal 768, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(32767,model:model)
+    assert_equal 4096, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(32768,model:model)
+    assert_equal 4096, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(262144,model:model,verifier:true)
+    assert_equal 128, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(65536,model:model,looped:true)
     meta['qwen4exp.expert_count'] = 128
-    assert_equal 512, Citron::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(65536,model:model,verifier:true)
+    assert_equal 512, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(65536,model:model,verifier:true)
   end
 
   def test_vulkan_kv_chunks
-    skip unless ENV['CITRON_VULKAN_MODEL'] && defined?(Citron::Engine::Qwen4::RX7900XTX::Compute::Context)
-    vk = Citron::Engine::Qwen4::RX7900XTX::Compute
-    io = Citron::SpillFile.open
+    skip unless ENV['CITRI_VULKAN_MODEL'] && defined?(Citri::Engine::Qwen4::RX7900XTX::Compute::Context)
+    vk = Citri::Engine::Qwen4::RX7900XTX::Compute
+    io = Citri::SpillFile.open
     vk.open(4096,File.expand_path('../build/prepare.spv',__dir__)) do |ctx,arena|
       # A final partial chunk and a nonzero file offset exercise both cursors.
       bytes = (1..37).to_a.pack('L*')
@@ -74,10 +74,10 @@ class PromptCacheTest < Minitest::Test
   end
 
   def test_vulkan_session_restore
-    path = ENV['CITRON_VULKAN_MODEL']
-    skip unless path && defined?(Citron::Engine::Qwen4::RX7900XTX::Compute::Context)
+    path = ENV['CITRI_VULKAN_MODEL']
+    skip unless path && defined?(Citri::Engine::Qwen4::RX7900XTX::Compute::Context)
     [:file,:ram].each do |storage|
-      c = Citron::Engine::Qwen4::RX7900XTX::PromptCache.new(Citron::Engine::Qwen4::RX7900XTX::GGUF.new(path),nil,4096,sessions:2,storage:storage)
+      c = Citri::Engine::Qwen4::RX7900XTX::PromptCache.new(Citri::Engine::Qwen4::RX7900XTX::GGUF.new(path),nil,4096,sessions:2,storage:storage)
       # Exercise a full prompt batch and a tail before switching sessions.
       a = Array.new(69) { |i| 100+i }
       assert_equal 0,warm(c,a,'a')
@@ -105,7 +105,7 @@ class PromptCacheTest < Minitest::Test
   end
 
   def test_cached_wide_tails_cover_aligned_remainders_without_changing_short_schedules
-    graph = Citron::Engine::Qwen4::RX7900XTX::Qwen4PromptGraph
+    graph = Citri::Engine::Qwen4::RX7900XTX::Qwen4PromptGraph
     [16,511,1024,4095].each do |first|
       modes = graph.tail_modes(4096,first,cached:true)
       widths, slots = modes.transpose
@@ -126,9 +126,9 @@ class PromptCacheTest < Minitest::Test
   # as the tail advances, so a dropped position is never needed again, and a
   # rewind of d tokens re-prefills at most max(SPACING, GROWTH*d) tokens.
   def test_checkpoints_thin_out_geometrically_from_the_tail
-    spacing = Citron::Engine::Qwen4::RX7900XTX::PromptCache::SPACING
-    growth = Citron::Engine::Qwen4::RX7900XTX::PromptCache::GROWTH
-    thin = Citron::Engine::Qwen4::RX7900XTX::PromptCache.method(:thin_checkpoints)
+    spacing = Citri::Engine::Qwen4::RX7900XTX::PromptCache::SPACING
+    growth = Citri::Engine::Qwen4::RX7900XTX::PromptCache::GROWTH
+    thin = Citri::Engine::Qwen4::RX7900XTX::PromptCache.method(:thin_checkpoints)
     {32 => 12, 128 => 16}.each do |blocks,limit|
       set = []
       tails = (1..blocks).flat_map { |i| [i*spacing-1234, i*spacing] }
@@ -149,9 +149,9 @@ class PromptCacheTest < Minitest::Test
   end
 
   def with_cache(sessions: 4, ram_mib: 8192)
-    cache = Citron::Engine::Qwen4::RX7900XTX::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
+    cache = Citri::Engine::Qwen4::RX7900XTX::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
     open = ->(*, **, &ready) { ready.call(Target.new) }
-    Citron::Engine::Qwen4::RX7900XTX::Qwen4Verifier.stub(:open, open) { yield cache }
+    Citri::Engine::Qwen4::RX7900XTX::Qwen4Verifier.stub(:open, open) { yield cache }
   ensure
     cache.close
   end
@@ -163,14 +163,14 @@ class PromptCacheTest < Minitest::Test
 
   def test_wide_cached_graph_keeps_large_tails_after_a_short_first_request
     [31,511,1025,3969].each do |tokens|
-      modes = Citron::Engine::Qwen4::RX7900XTX::Qwen4PromptGraph.tail_modes(4096,tokens)
+      modes = Citri::Engine::Qwen4::RX7900XTX::Qwen4PromptGraph.tail_modes(4096,tokens)
       widths, slots = modes.transpose
       assert_equal widths.uniq.sort.reverse, widths
       assert_includes widths, 3968
       assert_includes widths, 1024
       assert_includes widths, 256
       assert_equal slots.uniq, slots
-      assert_empty slots & [Citron::Engine::Qwen4::RX7900XTX::Compute::SAVE_STATE,Citron::Engine::Qwen4::RX7900XTX::Compute::LOAD_STATE]
+      assert_empty slots & [Citri::Engine::Qwen4::RX7900XTX::Compute::SAVE_STATE,Citri::Engine::Qwen4::RX7900XTX::Compute::LOAD_STATE]
     end
   end
 
@@ -219,7 +219,7 @@ class PromptCacheTest < Minitest::Test
       assert_equal 0,warm(cache,[1,2,3,4])
       assert_equal 0,warm(cache,[5,6,7,8])
       assert_equal 3,warm(cache,[1,2,3,9])
-      @sampling = Citron::Engine::Qwen4::RX7900XTX::Sampling.new(temperature:0.5,top_k:4)
+      @sampling = Citri::Engine::Qwen4::RX7900XTX::Sampling.new(temperature:0.5,top_k:4)
       assert_equal 3,warm(cache,[1,2,3,4])
     end
   end

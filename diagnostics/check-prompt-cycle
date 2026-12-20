@@ -1,5 +1,5 @@
 #!/usr/bin/env ruby
-require_relative '../lib/citron/engine/qwen4/rx7900xtx/qwen4'
+require_relative '../lib/citri/engine/qwen4/rx7900xtx/qwen4'
 
 require 'optparse'
 
@@ -10,9 +10,9 @@ parser = OptionParser.new do |opts|
 end
 parser.parse!
 abort parser.to_s unless ARGV.size == 1
-model = Citron::Engine::Qwen4::RX7900XTX::GGUF.new(ARGV.first)
+model = Citri::Engine::Qwen4::RX7900XTX::GGUF.new(ARGV.first)
 abort 'expected a qwen4exp checkpoint' unless model.metadata.fetch('general.architecture') == 'qwen4exp'
-reader = Citron::Engine::Qwen4::RX7900XTX::Qwen4Embedding.new(model)
+reader = Citri::Engine::Qwen4::RX7900XTX::Qwen4Embedding.new(model)
 begin
   # The second period has the correct predecessors across the wraparound.
   vectors, ple = Array.new(146) { |i| reader.next_token(1000+127*(i%73)) }.transpose
@@ -24,7 +24,7 @@ size = vectors.first.bytesize
 sample = ->(i) { i >= 73 ? 73+i%73 : i%73 }
 expected = {}
 [1, width].each do |batch|
-  graph = Citron::Engine::Qwen4::RX7900XTX::Qwen4.new(model, 0...4, probes.last+1, batch: batch)
+  graph = Citri::Engine::Qwen4::RX7900XTX::Qwen4.new(model, 0...4, probes.last+1, batch: batch)
   graph.run(resident: true) do |ctx, arena, device|
     puts device if batch == 1
     chain = [ctx]
@@ -39,13 +39,13 @@ expected = {}
         rows = ids.map { |i| ple[sample.call(i)] }.join
         arena[graph.ple_input*4,rows.bytesize] = rows
         arena[graph.position*4,positions.bytesize] = positions
-        Citron::Engine::Qwen4::RX7900XTX::Compute.check(Citron::Engine::Qwen4::RX7900XTX::Compute.run_chain(chain, 1, step > 1 ? 1 : 0))
+        Citri::Engine::Qwen4::RX7900XTX::Compute.check(Citri::Engine::Qwen4::RX7900XTX::Compute.run_chain(chain, 1, step > 1 ? 1 : 0))
         pos += step
       end
       arena[graph.position*4,4] = [pos].pack('L')
       arena[graph.input*4,size] = vectors[sample.call(pos)]
       arena[graph.ple_input*4,ple.first.bytesize] = ple[sample.call(pos)]
-      Citron::Engine::Qwen4::RX7900XTX::Compute.check(Citron::Engine::Qwen4::RX7900XTX::Compute.run_chain(chain, 1, 0))
+      Citri::Engine::Qwen4::RX7900XTX::Compute.check(Citri::Engine::Qwen4::RX7900XTX::Compute.run_chain(chain, 1, 0))
       values = arena[graph.output*4,size].unpack('e*')
       if batch == 1
         expected[pos] = values

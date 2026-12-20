@@ -82,7 +82,7 @@ static void grid_tile(int type,const uint8_t *src,uint32_t *dst,int size) {
     }
 }
 
-int citron_compact_tiles(int type,const uint8_t *src,uint32_t *dst,int cols,int rows) {
+int citri_compact_tiles(int type,const uint8_t *src,uint32_t *dst,int cols,int rows) {
     switch (type) {
     case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
     case GGML_TYPE_Q8_0: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ2_XS:

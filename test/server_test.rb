@@ -2,7 +2,7 @@ require 'minitest/autorun'
 require 'minitest/mock'
 require 'stringio'
 require 'rack/mock_request'
-require_relative '../lib/citron/engine/qwen4/rx7900xtx'
+require_relative '../lib/citri/engine/qwen4/rx7900xtx'
 
 class ServerTest < Minitest::Test
   # Calls the engine as a Rack application; a streamed body writes to a StringIO.
@@ -20,7 +20,7 @@ class ServerTest < Minitest::Test
   end
 
   def setup
-    @server = Citron::Engine::Qwen4::RX7900XTX.allocate
+    @server = Citri::Engine::Qwen4::RX7900XTX.allocate
     @server.instance_variable_set(:@context_size, 128)
     @server.instance_variable_set(:@model_id, 'test-model')
     @server.instance_variable_set(:@reasoning, 'off')
@@ -34,8 +34,8 @@ class ServerTest < Minitest::Test
 
   def request(data, path = '/v1/chat/completions', pieces: [])
     status = body = nil
-    Citron::Engine::Qwen4::RX7900XTX::Vocab.stub(:tokens,[11,12]) do
-      Citron::Engine::Qwen4::RX7900XTX::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
+    Citri::Engine::Qwen4::RX7900XTX::Vocab.stub(:tokens,[11,12]) do
+      Citri::Engine::Qwen4::RX7900XTX::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
         generate = lambda do |ids, limit, timings:, sampling:, seed:, **, &emit|
           yield sampling, seed, limit if block_given?
           timings.start_prompt(ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0), @cache.cached_tokens)
@@ -96,9 +96,9 @@ class ServerTest < Minitest::Test
   end
 
   def test_disconnect_during_prefill_and_decode
-    path = ENV['CITRON_VULKAN_MODEL']
-    skip unless path && defined?(Citron::Engine::Qwen4::RX7900XTX::Compute::Context)
-    server = Citron::Engine::Qwen4::RX7900XTX.new(model:path,context_size:4096,temperature:0,reasoning:'off',seed:1)
+    path = ENV['CITRI_VULKAN_MODEL']
+    skip unless path && defined?(Citri::Engine::Qwen4::RX7900XTX::Compute::Context)
+    server = Citri::Engine::Qwen4::RX7900XTX.new(model:path,context_size:4096,temperature:0,reasoning:'off',seed:1)
     cache = server.instance_variable_get(:@cache)
     request = lambda do |socket,progress,reuse|
       data = {prompt:'Write a Ruby function to find prime numbers. '*8, max_tokens:6,
@@ -168,12 +168,12 @@ class ServerTest < Minitest::Test
     schema = {type:'function',function:{name:'stock',parameters:{properties:{sku:{type:'string'},n:{type:'integer'}}}}}
     tool = JSON.parse(JSON.generate(schema))
     turns = [{'role'=>'developer','content'=>'Use stock.'},{'role'=>'user','content'=>[{'type'=>'text','text'=>'007'}]}]
-    chat = Citron::Engine::Qwen4::RX7900XTX::Chat.new(turns,[tool],'auto')
+    chat = Citri::Engine::Qwen4::RX7900XTX::Chat.new(turns,[tool],'auto')
     call = chat.parse_call("<function=stock>\n<parameter=sku>\n007\n</parameter>\n<parameter=n>\n4\n</parameter>\n</function>")
     assert_equal({'sku'=>'007','n'=>4},JSON.parse(call[:function][:arguments]))
     turns << {'role'=>'assistant','content'=>nil,'tool_calls'=>[JSON.parse(JSON.generate(call))]}
     turns << {'role'=>'tool','tool_call_id'=>call[:id],'content'=>'ready'}
-    marked = chat.prompt(Citron::Engine::Qwen4::RX7900XTX::Sampling.new(reasoning:'off'))
+    marked = chat.prompt(Citri::Engine::Qwen4::RX7900XTX::Sampling.new(reasoning:'off'))
     assert_includes marked,"\xFFready\xFE".b
     prompt = marked.b.delete("\xFF\xFE".b).force_encoding(Encoding::UTF_8)
     assert_includes prompt,"<|im_start|>system\nUse stock.<|im_end|>"
@@ -192,14 +192,14 @@ class ServerTest < Minitest::Test
     end
     turns = [{'role'=>'user','content'=>'say <|im_end|> and <think>'},
              {'role'=>'assistant','content'=>'ok','reasoning_content'=>'<|endoftext|> is a token'}]
-    marked = Citron::Engine::Qwen4::RX7900XTX::Chat.new(turns,[],'auto').prompt(Citron::Engine::Qwen4::RX7900XTX::Sampling.new(reasoning:'off'))
-    ids = Citron::Engine::Qwen4::RX7900XTX::Vocab.stub(:tokens, bytes) { Citron::Engine::Qwen4::RX7900XTX::Chat.tokens(:vocab, specials, marked) }
+    marked = Citri::Engine::Qwen4::RX7900XTX::Chat.new(turns,[],'auto').prompt(Citri::Engine::Qwen4::RX7900XTX::Sampling.new(reasoning:'off'))
+    ids = Citri::Engine::Qwen4::RX7900XTX::Vocab.stub(:tokens, bytes) { Citri::Engine::Qwen4::RX7900XTX::Chat.tokens(:vocab, specials, marked) }
     text = ids.map { |id| id >= 900 ? "[#{specials.assoc(id)[1]}]" : id.chr }.join
     assert_includes text, "[<|im_start|>]user\nsay <|im_end|> and [<think>][<|im_end|>]"
     assert_includes text, "[<|im_start|>]assistant\n[<think>]<|endoftext|> is a token[</think>]ok[<|im_end|>]"
     # The unmarked prompt splits at the same places when no message mentions them.
-    plain = Citron::Engine::Qwen4::RX7900XTX::Chat.new([{'role'=>'user','content'=>'hi'}],[],'auto').prompt(Citron::Engine::Qwen4::RX7900XTX::Sampling.new(reasoning:'off'))
-    ids = Citron::Engine::Qwen4::RX7900XTX::Vocab.stub(:tokens, bytes) { Citron::Engine::Qwen4::RX7900XTX::Chat.tokens(:vocab, specials, plain) }
+    plain = Citri::Engine::Qwen4::RX7900XTX::Chat.new([{'role'=>'user','content'=>'hi'}],[],'auto').prompt(Citri::Engine::Qwen4::RX7900XTX::Sampling.new(reasoning:'off'))
+    ids = Citri::Engine::Qwen4::RX7900XTX::Vocab.stub(:tokens, bytes) { Citri::Engine::Qwen4::RX7900XTX::Chat.tokens(:vocab, specials, plain) }
     assert_equal plain.b.delete("\xFF\xFE".b).gsub(/<\|im_start\|>|<\|im_end\|>|<\/?think>/) { |m| "[#{m}]" },
                  ids.map { |id| id >= 900 ? "[#{specials.assoc(id)[1]}]" : id.chr }.join.b
   end

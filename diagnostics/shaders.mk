@@ -1,4 +1,4 @@
-include ext/citron/engine/qwen4/rx7900xtx/shaders.mk
+include ext/citri/engine/qwen4/rx7900xtx/shaders.mk
 
 .PHONY: diagnostics
 DIAGNOSTIC_SHADERS = decode f32_matvec iq4_xs_matvec moe \
