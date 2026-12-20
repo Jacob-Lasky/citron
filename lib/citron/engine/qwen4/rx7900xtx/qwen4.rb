@@ -1,9 +1,10 @@
+require_relative 'base'
 require_relative 'graph'
 require_relative 'sampling'
 require_relative 'langfix'
 require_relative 'images'
 
-module Citron
+class Citron::Engine::Qwen4::RX7900XTX
   # Single-sequence Qwen4 trunk. Groups exchange four residual streams on device.
   class Qwen4 < Graph
     # Compact projection IDs occupy the range starting at 32. A nil layout
@@ -459,7 +460,7 @@ module Citron
         raise ArgumentError, '--langfix requires the Qwen4 v4 probe dimensions and vocabulary'
       end
 
-      @langfix = File.binread(File.expand_path('../../build/langfix.bin', __dir__))
+      @langfix = File.binread(File.join(ROOT, 'build/langfix.bin'))
       penalties_offset = 30*@emb + 30 # D and b precede the class table
       ids_offset = penalties_offset + 18*30 + 4
       raise 'invalid LangFix table size' unless @langfix.bytesize == 4*ids_offset + @output_size

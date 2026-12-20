@@ -15,14 +15,18 @@ At commit `595609a`, Citron achieved the following throughput (tokens/s) with 65
 
 ## Build
 
-Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools, Git LFS, and `unzip`. The chat UI also requires the Ruby `webrick` gem. To run `rake test` with Minitest 6, first run `gem install minitest minitest-mock webrick`. Minitest 5 includes `minitest/mock`.
+Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools, Git LFS, and `unzip`. The core requires the Ruby `rack`, `rackup` and `webrick` gems. To run `rake test` with Minitest 6, first run `gem install minitest minitest-mock rack rackup webrick`. Minitest 5 includes `minitest/mock`.
 
-From the checkout, build Citron with the following commands:
+This repository is the `Qwen4/RX7900XTX` engine. The `citron` command, its OpenAI-compatible server and the chat UI come from the [citron core repository](https://github.com/kazuho/citron). Clone it next to this checkout, so that the engine finds the core in `../citron` until the `citron` gem is installed.
+
+From this checkout, build the engine with the following commands. Run `rake chat_ui` in the core checkout to prepare the chat UI.
 
 ```sh
 git submodule update --init
 rake
 ```
+
+The commands below run the launcher from the core checkout. `-I lib` adds this engine to its load path, and `-e Qwen4/RX7900XTX` selects it.
 
 We recommend using the GSQ-RCO models from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF). Save them with the names below:
 
@@ -38,14 +42,14 @@ Citron also supports [Unsloth's UD-IQ4_XS or UD-Q4_K_M files](https://huggingfac
 Start the OpenAI-compatible endpoint at `http://127.0.0.1:8080/v1`. Pass the first shard with `--model`; Citron finds the second shard in the same directory.
 
 ```sh
-bin/citron --listen --model /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+../citron/bin/citron -I lib -e Qwen4/RX7900XTX --listen --model /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 ```
 
 Use that base URL in your client. Get the model ID from `GET /v1/models` and send messages to `POST /v1/chat/completions`. For browser access, open the [bundled chat UI](http://127.0.0.1:8080/).
 
 To listen on another port, use `--listen 9000`. A port alone binds to loopback. Use `--listen HOST:PORT` to choose an address. The API accepts requests without authentication.
 
-Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `bin/citron --help` for all options.
+Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `../citron/bin/citron -I lib -e Qwen4/RX7900XTX --help` for all options.
 
 ### DFlash2 Drafter
 
@@ -58,7 +62,7 @@ draft_gguf="$PWD/Qwen4-35B-A3B-DFlash2-Q8_0.gguf"
 llama-quantize --tensor-type 'selector_.*=bf16' Qwen4-35B-A3B-DFlash2-BF16.gguf "$draft_gguf" q8_0
 ```
 
-Add `--draft "$draft_gguf"` to the `bin/citron` command to enable DFlash2.
+Add `--draft "$draft_gguf"` to the `citron` command to enable DFlash2.
 
 ### Images
 
@@ -66,7 +70,7 @@ To accept images, download the [vision projector (903 MB)](https://huggingface.c
 
 ### Fixing Language Mixtures
 
-Use `--langfix` to reduce unintended language switching in the answer. Citron skips the correction inside `<think>…</think>`. [Qwen4 LangFix](https://github.com/yi-sudo/qwen4-langfix)
+Use `--enable-langfix` to reduce unintended language switching in the answer. Citron skips the correction inside `<think>…</think>`. [Qwen4 LangFix](https://github.com/yi-sudo/qwen4-langfix)
 
 ### Raising the Reasoning Temperature
 [@raspy135 reported](https://x.com/raspy135/status/2129447779777015836) that a higher temperature during reasoning improved Qwen4’s scores on GPQA Diamond and AIME 2024. Try `--reasoning-temperature 0.9 --temperature 0.6`.
@@ -77,11 +81,13 @@ Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforth
 
 ### Command-line Mode
 
-Without `--listen`, Citron reads a prompt from stdin and writes its response to stdout.
+Without `--listen`, Citron reads a prompt from stdin, sends it as one user message, and writes the answer to stdout and any reasoning to stderr.
 
 ```sh
-echo 'What is the purpose of HTTP caching?' | bin/citron --model /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+echo 'What is the purpose of HTTP caching?' | ../citron/bin/citron -I lib -e Qwen4/RX7900XTX --model /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 ```
+
+For benchmarks and profiling, `bin/citron-engine` runs one generation in this engine directly and reports its timings. It accepts the same model and sampling options, and `--raw-prompt` completes stdin verbatim.
 
 ## Frequently Asked Questions
 

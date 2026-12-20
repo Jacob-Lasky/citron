@@ -1,6 +1,7 @@
+require_relative 'base'
 require_relative 'native'
 
-module Citron
+class Citron::Engine::Qwen4::RX7900XTX
   module Compute
     # The server owns these resources across requests. Release children before their device.
     class Lifetime

@@ -1,5 +1,5 @@
 #!/usr/bin/env ruby
-require_relative '../lib/citron/qwen4_verifier'
+require_relative '../lib/citron/engine/qwen4/rx7900xtx/qwen4_verifier'
 require 'digest'
 require 'optparse'
 $stdout.sync = true
@@ -13,7 +13,7 @@ adapter = nil
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [--context-size N] [--prefill-batch N] [--looped FILE] MODEL.gguf PROMPT.txt"
   opts.on('--prefill-batch N', Integer, 'Prompt batch width') { |n| batch = n }
-  opts.on('--looped FILE', 'Three-pass Qwen4 adapter') { |path| adapter = Citron::Weights.loop_adapter(path) }
+  opts.on('--looped FILE', 'Three-pass Qwen4 adapter') { |path| adapter = Citron::Engine::Qwen4::RX7900XTX::Weights.loop_adapter(path) }
   opts.on('--context-size N', Integer, 'Context capacity in tokens') { |n| capacity = n }
 end
 begin
@@ -23,19 +23,19 @@ rescue OptionParser::ParseError => e
 end
 abort parser.to_s unless ARGV.size == 2 && capacity.positive?
 path,prompt = ARGV
-model = Citron::GGUF.new(path)
-vocab = Citron::Vocab.open(path)
+model = Citron::Engine::Qwen4::RX7900XTX::GGUF.new(path)
+vocab = Citron::Engine::Qwen4::RX7900XTX::Vocab.open(path)
 begin
-  ids = Citron::Vocab.tokens(vocab,File.binread(prompt))
-  suffix = Citron::Vocab.tokens(vocab,"HTTP/2 flow control applies to both stream and connection windows. " * 40)
+  ids = Citron::Engine::Qwen4::RX7900XTX::Vocab.tokens(vocab,File.binread(prompt))
+  suffix = Citron::Engine::Qwen4::RX7900XTX::Vocab.tokens(vocab,"HTTP/2 flow control applies to both stream and connection windows. " * 40)
 ensure
-  Citron::Vocab.close(vocab)
+  Citron::Engine::Qwen4::RX7900XTX::Vocab.close(vocab)
 end
-batch ||= Citron::Qwen4.prefill_batch(ids.size,model:model,capacity:capacity,verifier:true,looped:adapter)
+batch ||= Citron::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(ids.size,model:model,capacity:capacity,verifier:true,looped:adapter)
 widths = (1..8).to_a
 cases = widths.flat_map { |w| [0,w/2,w-1,w].uniq.map { |keep| [w,keep] } }
 reference = []
-Citron::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch,split_ffn:true) do |v|
+Citron::Engine::Qwen4::RX7900XTX::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch,split_ffn:true) do |v|
   puts v.device
   start = clock
   v.prefill(ids)
@@ -50,7 +50,7 @@ Citron::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch,split_ffn:t
     offset += keep+1
   end
 end
-Citron::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch) do |v|
+Citron::Engine::Qwen4::RX7900XTX::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch) do |v|
   v.prefill(ids)
   widths.each do |width|
     tokens = suffix.first(width)

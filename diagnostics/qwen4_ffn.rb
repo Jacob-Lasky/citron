@@ -1,5 +1,5 @@
-require_relative '../lib/citron/weights'
-require_relative '../lib/citron/compute'
+require_relative '../lib/citron/engine/qwen4/rx7900xtx/weights'
+require_relative '../lib/citron/engine/qwen4/rx7900xtx/compute'
 
 module Citron
   # The first Qwen4 block has IQ2_XXS gate/up and IQ3_S down projections.

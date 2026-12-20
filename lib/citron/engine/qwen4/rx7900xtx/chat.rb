@@ -1,9 +1,10 @@
+require_relative 'base'
 require 'base64'
 require 'json'
 require 'securerandom'
 require_relative 'sampling'
 
-module Citron
+class Citron::Engine::Qwen4::RX7900XTX
   # Text turns, images and function calls in the Qwen4 GGUF chat template.
   class Chat
     IMAGE = '<|vision_start|><|image_pad|><|vision_end|>'

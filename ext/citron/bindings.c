@@ -155,8 +155,10 @@ void citron_transfer_file(int fd, int64_t pos, char *p, size_t left, int restore
         rb_raise(rb_eIOError, "short session KV transfer");
 }
 
-void Init_citron_native(void) {
-    VALUE citron = rb_define_module("Citron");
+// The engine class is defined in Ruby before this library loads; its native
+// classes nest under it so that other engines' libraries can coexist.
+void Init_citron_qwen4_rx7900xtx(void) {
+    VALUE citron = rb_path2class("Citron::Engine::Qwen4::RX7900XTX");
     buffer_class = rb_define_class_under(citron, "Buffer", rb_cObject);
     rb_undef_alloc_func(buffer_class);
     rb_define_method(buffer_class, "+", buffer_add, 1);

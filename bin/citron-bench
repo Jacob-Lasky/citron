@@ -50,10 +50,10 @@ end
 
 # Give the native Strata runner the same token IDs as Citron.
 def strata_generate(env, args, model, prompt, out, log)
-  require_relative '../lib/citron/native'
-  vocab = Citron::Vocab.open(model)
+  require_relative '../lib/citron/engine/qwen4/rx7900xtx/native'
+  vocab = Citron::Engine::Qwen4::RX7900XTX::Vocab.open(model)
   Dir.mktmpdir('citron-strata') do |dir|
-    ids = Citron::Vocab.tokens(vocab,File.binread(prompt))
+    ids = Citron::Engine::Qwen4::RX7900XTX::Vocab.tokens(vocab,File.binread(prompt))
     path = File.join(dir,'prompt.ids')
     File.write(path,ids.join(' '))
     produced = nil
@@ -70,12 +70,12 @@ def strata_generate(env, args, model, prompt, out, log)
     raise 'Strata produced no token IDs' if !produced || produced.empty?
     raise 'Strata did not activate its DFlash2 drafter' if args.include?('--draft-model') && !neural_draft
     produced.each do |id|
-      break if Citron::Vocab.eog?(vocab,id)
-      out.write(Citron::Vocab.piece(vocab,id))
+      break if Citron::Engine::Qwen4::RX7900XTX::Vocab.eog?(vocab,id)
+      out.write(Citron::Engine::Qwen4::RX7900XTX::Vocab.piece(vocab,id))
     end
   end
 ensure
-  Citron::Vocab.close(vocab) if vocab
+  Citron::Engine::Qwen4::RX7900XTX::Vocab.close(vocab) if vocab
 end
 
 root = File.expand_path('..', __dir__)
@@ -195,7 +195,7 @@ end
 args = case mode
        when 'ordinary', 'dflash'
          # The benchmark prompts already contain the complete generation prefix.
-         cmd = ['bin/citron', '--raw-prompt', '--model', options[:model], '--context-size', context_size.to_s,
+         cmd = ['bin/citron-engine', '--raw-prompt', '--model', options[:model], '--context-size', context_size.to_s,
                 '--max-output-tokens', limit.to_s, '--seed', seed.to_s,
                 '--temperature', temperature.to_s,
                 '--top-p', top_p.to_s, '--top-k', top_k.to_s,

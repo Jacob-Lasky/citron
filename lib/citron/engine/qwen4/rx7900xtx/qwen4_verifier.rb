@@ -1,6 +1,7 @@
+require_relative 'base'
 require_relative 'qwen4_prompt_graph'
 
-module Citron
+class Citron::Engine::Qwen4::RX7900XTX
   # All widths share a single set of weights, KV caches and recurrent state.
   class Qwen4VerifierGraph < Qwen4PromptGraph
     WIDTH_MODES = {1=>0, 2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4}.freeze

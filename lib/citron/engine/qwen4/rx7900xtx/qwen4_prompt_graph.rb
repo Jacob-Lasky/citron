@@ -1,6 +1,7 @@
+require_relative 'base'
 require_relative 'qwen4'
 
-module Citron
+class Citron::Engine::Qwen4::RX7900XTX
   # Long-prompt groups share working memory among consecutive layers. A
   # speculative group also exposes one layer's features to the draft model.
   class Qwen4PromptGraph < Qwen4

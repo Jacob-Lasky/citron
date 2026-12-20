@@ -1,4 +1,5 @@
-module Citron
+require_relative 'base'
+class Citron::Engine::Qwen4::RX7900XTX
   class Graph
     def prompt_times(ctx, base = @prompt_base, params_buffer = @prompt_params, dispatches = @prompt_dispatches)
       return {} unless dispatches

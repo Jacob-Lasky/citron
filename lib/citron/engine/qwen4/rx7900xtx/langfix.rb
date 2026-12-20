@@ -1,4 +1,5 @@
-module Citron
+require_relative 'base'
+class Citron::Engine::Qwen4::RX7900XTX
   # Each target row predicts the token after its input. Keep the phase with
   # the request so restoring a cached prompt never restores another reply's phase.
   class LangFixPhase

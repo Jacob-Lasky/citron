@@ -1,11 +1,11 @@
 #!/usr/bin/env ruby
-require_relative '../lib/citron/weights'
+require_relative '../lib/citron/engine/qwen4/rx7900xtx/weights'
 require 'open3'
-require_relative '../lib/citron/compute'
+require_relative '../lib/citron/engine/qwen4/rx7900xtx/compute'
 
 bench = ARGV.delete('--bench')
 abort "usage: #{$0} [--bench] MODEL.gguf [TENSOR]" unless (1..2).cover?(ARGV.size)
-model = Citron::GGUF.new(ARGV[0])
+model = Citron::Engine::Qwen4::RX7900XTX::GGUF.new(ARGV[0])
 tensor = model.tensors.fetch(ARGV.fetch(1, 'blk.0.ffn_gate_shexp.weight'))
 cols, rows = tensor.dims
 formats = { 'Q8_0' => [32, 34, 'q8'], 'IQ4_XS' => [256, 136, 'iq4_xs'] }
@@ -19,7 +19,7 @@ arena_bytes = (output_word + rows) * 4
 
 weights = File.binread(model.path, weight_bytes, tensor.offset)
 abort 'truncated tensor' unless weights.bytesize == weight_bytes
-vk = Citron::Compute
+vk = Citron::Engine::Qwen4::RX7900XTX::Compute
 shader = File.expand_path("../build/#{kernel}_matvec.spv", __dir__)
 vk.open(arena_bytes, shader) do |ctx, arena|
   puts "#{vk.device_name(ctx)} / #{tensor.name} / #{cols} x #{rows}"
@@ -28,7 +28,7 @@ vk.open(arena_bytes, shader) do |ctx, arena|
   vk.check(vk.finish(ctx))
   row_bytes = weight_bytes / rows
   floats = "\0" * (cols * 4)
-  dequantize = Citron::Weights.decoder(tensor)
+  dequantize = Citron::Engine::Qwen4::RX7900XTX::Weights.decoder(tensor)
   [41, 42].each do |seed|
     random = Random.new(seed)
     input = Array.new(cols) { random.rand * 2 - 1 }.pack('e*')
@@ -44,7 +44,7 @@ vk.open(arena_bytes, shader) do |ctx, arena|
       command = File.expand_path('../build/bench-matvec', __dir__)
       abort 'Build the GGML comparator with rake reference' unless File.executable?(command)
       result, status = Open3.capture2(command, model.path, tensor.offset.to_s,
-        Citron::GGUF::TYPES.index(tensor.type).to_s, cols.to_s, rows.to_s, stdin_data: input)
+        Citron::Engine::Qwen4::RX7900XTX::GGUF::TYPES.index(tensor.type).to_s, cols.to_s, rows.to_s, stdin_data: input)
       abort 'GGML Vulkan benchmark failed' unless status.success?
       ms = Float(result)
       puts "median submit-to-completion: Citron %.3f ms, GGML Vulkan %.3f ms" % [times.drop(5).sort[15], ms]

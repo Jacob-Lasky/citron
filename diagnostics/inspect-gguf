@@ -1,9 +1,9 @@
 #!/usr/bin/env ruby
-require_relative '../lib/citron/gguf'
+require_relative '../lib/citron/engine/qwen4/rx7900xtx/gguf'
 
 abort "usage: #{$0} MODEL.gguf [...]" if ARGV.empty?
 ARGV.each do |path|
-  model = Citron::GGUF.new(path)
+  model = Citron::Engine::Qwen4::RX7900XTX::GGUF.new(path)
   puts File.basename(path), model.metadata.fetch('general.architecture', '(split shard)')
   p model.tensors.values.map(&:type).tally
   model.tensors.each_value do |t|

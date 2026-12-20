@@ -1,8 +1,9 @@
+require_relative 'base'
 require_relative 'compute'
 require_relative 'weights'
 require_relative 'graph_prefill'
 
-module Citron
+class Citron::Engine::Qwen4::RX7900XTX
   # Single-sequence text decode. Each instance records a consecutive group of layers.
   class Graph
     KERNELS = %w[decode attention_tile prepare].freeze
@@ -20,7 +21,7 @@ module Citron
       @next_temporary = TEMP_BASE
       @partial_slots = {}
       @matrix_partials = {}
-      @tables = File.binread(File.expand_path('../../build/iq-tables.bin', __dir__))
+      @tables = File.binread(File.join(ROOT, 'build/iq-tables.bin'))
       @table_offset = reserve(@tables.bytesize / 4)
       @variants = {}
       @prompt_kernels = {}
@@ -83,7 +84,7 @@ module Citron
 
     def shader_path(name)
       dir = workspace_bytes && name != 'qwen4_loop' ? 'workspace' : '.'
-      File.expand_path("../../build/#{dir}/#{name}.spv", __dir__)
+      File.join(ROOT, "build/#{dir}/#{name}.spv")
     end
 
     def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil)

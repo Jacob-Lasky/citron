@@ -3,7 +3,7 @@
 # and reports pairs of temporaries that are live at the same time in a
 # sequence that runs (the generic ops, the fused decode sequence, prompt
 # schedules, short tails, verification widths) yet share memory.
-require_relative '../lib/citron/qwen4_verifier'
+require_relative '../lib/citron/engine/qwen4/rx7900xtx/qwen4_verifier'
 require 'optparse'
 
 batches = [8, 64, 128, 256, 512, 768, 1024]
@@ -15,13 +15,13 @@ parser = OptionParser.new do |opts|
 end
 parser.parse!
 abort parser.to_s unless ARGV.size == 1
-model = Citron::GGUF.new(ARGV.first)
+model = Citron::Engine::Qwen4::RX7900XTX::GGUF.new(ARGV.first)
 layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
-Citron::Graph.check_temporaries = true
+Citron::Engine::Qwen4::RX7900XTX::Graph.check_temporaries = true
 options = {prompt_tokens: 4096, prompt_cache_layer: layers-1}
 failed = false
 batches.each do |batch|
-  {'completion' => Citron::Qwen4CompletionGraph, 'verifier' => Citron::Qwen4VerifierGraph}.each do |kind, graph|
+  {'completion' => Citron::Engine::Qwen4::RX7900XTX::Qwen4CompletionGraph, 'verifier' => Citron::Engine::Qwen4::RX7900XTX::Qwen4VerifierGraph}.each do |kind, graph|
     next if kind == 'verifier' && batch < 8
     extra = kind == 'verifier' ? {taps: []} : {}
     groups = graph.groups(model, 0...layers, capacity, batch, **extra, **options)

@@ -1,4 +1,5 @@
-module Citron
+require_relative 'base'
+class Citron::Engine::Qwen4::RX7900XTX
   class Sampling
     EFFORTS = %w[off low high xhigh].freeze
     DEFAULT_EFFORT = 'high'.freeze

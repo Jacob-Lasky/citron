@@ -1,7 +1,8 @@
+require_relative 'base'
 require_relative 'compute'
 require_relative 'weights'
 
-module Citron
+class Citron::Engine::Qwen4::RX7900XTX
   # A five-layer DFlash2 forecast reads confirmed target K/V from the ring.
   # Each layer puts its provisional K/V in the eight slots following the ring.
   class DraftGraph
@@ -70,7 +71,7 @@ module Citron
       raise 'missing shared draft buffers' if (@shared_head && !buffers) || (buffers && buffers.size!=6)
       @kernels = {}
       @first = @next_pos = @pending_injection = nil
-      code = File.expand_path('../../build/dflash2.spv',__dir__)
+      code = File.join(ROOT, 'build/dflash2.spv')
       profile = ENV['CITRON_PROFILE_DRAFT']=='1'
       @profile_labels = [] if profile
       Compute.open(@words*4,code,profile_decode:profile,host_table_bytes:2*@vocab*512,
@@ -159,11 +160,11 @@ module Citron
     def snapshot
       flush_injection
       Compute.check(Compute.run_chain(@chain,1,Compute::SAVE_STATE))
-      [@first,@next_pos,Compute.read_state(@host,@state_ranges)]
+      [Compute.read_state(@host,@state_ranges),[@first,@next_pos]]
     end
 
     def rewind(snapshot)
-      @first,@next_pos,data = snapshot
+      data,(@first,@next_pos) = snapshot
       @pending_injection = nil
       return unless data
       Compute.write_state(@host,@state_ranges,data)
@@ -252,7 +253,7 @@ module Citron
 
     def kernel(name,formats=nil)
       @kernels[[name,formats]] ||= begin
-        code=File.binread(File.expand_path("../../build/#{name}.spv",__dir__))
+        code=File.binread(File.join(ROOT, "build/#{name}.spv"))
         status=formats ? Compute.add_wave32_variant(@ctx,code,code.bytesize,2,formats.pack('L2')) :
                          Compute.add_kernel(@ctx,code,code.bytesize)
         Compute.check(status)

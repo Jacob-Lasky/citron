@@ -1,26 +1,31 @@
 require 'minitest/autorun'
 require 'minitest/mock'
 require 'stringio'
-require_relative '../lib/citron/server'
+require 'rack/mock_request'
+require_relative '../lib/citron/engine/qwen4/rx7900xtx'
 
 class ServerTest < Minitest::Test
-  Request = Struct.new(:path,:request_method,:body) do
-    def [](name) = (name == 'content-type' ? 'application/json' : nil)
+  # Calls the engine as a Rack application; a streamed body writes to a StringIO.
+  def call(server, path, data)
+    env = Rack::MockRequest.env_for(path, method: 'POST', input: JSON.generate(data), 'CONTENT_TYPE' => 'application/json')
+    status, _, body = server.call(env)
+    [status, body]
   end
-  Response = Struct.new(:status,:body,:chunked) do
-    def []=(key,value)
-      (@headers ||= {})[key] = value
-    end
+
+  def read(body)
+    return body.join unless body.respond_to?(:call)
+    io = StringIO.new
+    body.call(io)
+    io.string
   end
 
   def setup
-    @server = Citron::Server.allocate
-    @server.instance_variable_set(:@capacity, 128)
-    @server.instance_variable_set(:@name, 'test-model')
+    @server = Citron::Engine::Qwen4::RX7900XTX.allocate
+    @server.instance_variable_set(:@context_size, 128)
+    @server.instance_variable_set(:@model_id, 'test-model')
     @server.instance_variable_set(:@reasoning, 'off')
-    @server.instance_variable_set(:@seed, 1)
+    @server.instance_variable_set(:@default_seed, 1)
     @server.instance_variable_set(:@sampling_options, {})
-    @server.instance_variable_set(:@slot, Mutex.new)
     @server.instance_variable_set(:@specials, [])
     @cache = Struct.new(:cached_tokens).new(0)
     @cache.define_singleton_method(:generate) { }
@@ -28,10 +33,9 @@ class ServerTest < Minitest::Test
   end
 
   def request(data, path = '/v1/chat/completions', pieces: [])
-    res = Response.new(200)
-    req = Request.new(path, 'POST', JSON.generate(data))
-    Citron::Vocab.stub(:tokens,[11,12]) do
-      Citron::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
+    status = body = nil
+    Citron::Engine::Qwen4::RX7900XTX::Vocab.stub(:tokens,[11,12]) do
+      Citron::Engine::Qwen4::RX7900XTX::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
         generate = lambda do |ids, limit, timings:, sampling:, seed:, **, &emit|
           yield sampling, seed, limit if block_given?
           timings.start_prompt(ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0), @cache.cached_tokens)
@@ -39,22 +43,18 @@ class ServerTest < Minitest::Test
           pieces.each_index(&emit) unless limit.zero?
         end
         @cache.stub(:generate, generate) do
-          @server.handle(req,res)
-          if res.chunked
-            io = StringIO.new
-            res.body.call(io)
-            res.body = io.string
-          end
+          status, body = call(@server, path, data)
+          body = read(body)
         end
       end
     end
-    [res.status,res.body]
+    [status,body]
   end
 
   def test_request_overrides_server_defaults_for_one_turn
     @server.instance_variable_set(:@reasoning, 'low')
     @server.instance_variable_set(:@sampling_options, {temperature: 0.6, min_p: 0.1})
-    @server.instance_variable_set(:@seed, 23)
+    @server.instance_variable_set(:@default_seed, 23)
     @server.instance_variable_set(:@max_output_tokens, 12)
     messages = [{role: 'user', content: 'Hi'}]
     overrides = {chat_template_kwargs: {enable_thinking: false}, temperature: 0, seed: 0, max_tokens: 24}
@@ -97,15 +97,14 @@ class ServerTest < Minitest::Test
 
   def test_disconnect_during_prefill_and_decode
     path = ENV['CITRON_VULKAN_MODEL']
-    skip unless path && defined?(Citron::Compute::Context)
-    server = Citron::Server.new(path,context_size:4096,temperature:0,reasoning:'off',seed:1)
+    skip unless path && defined?(Citron::Engine::Qwen4::RX7900XTX::Compute::Context)
+    server = Citron::Engine::Qwen4::RX7900XTX.new(model:path,context_size:4096,temperature:0,reasoning:'off',seed:1)
     cache = server.instance_variable_get(:@cache)
     request = lambda do |socket,progress,reuse|
       data = {prompt:'Write a Ruby function to find prime numbers. '*8, max_tokens:6,
               stream:true, return_progress:progress, cache_prompt:reuse}
-      res = Response.new(200)
-      server.handle(Request.new('/v1/completions','POST',JSON.generate(data)),res)
-      res.body.call(socket)
+      _, body = call(server, '/v1/completions', data)
+      body.call(socket)
     end
     complete = lambda do |reuse|
       socket = StringIO.new
@@ -132,10 +131,9 @@ class ServerTest < Minitest::Test
   end
 
   def test_stream_reports_inference_io_errors
-    res = Response.new(200)
     socket = StringIO.new
-    @server.send(:stream_response,res,{},false,false,nil,-> { raise IOError, 'spill failed' })
-    _,log = capture_io { res.body.call(socket) }
+    _, _, body = @server.send(:stream_response,{},false,false,nil,-> { raise IOError, 'spill failed' },nil)
+    _,log = capture_io { body.call(socket) }
     assert_includes log,'spill failed'
     assert_includes socket.string,'Inference failed'
   end
@@ -170,12 +168,12 @@ class ServerTest < Minitest::Test
     schema = {type:'function',function:{name:'stock',parameters:{properties:{sku:{type:'string'},n:{type:'integer'}}}}}
     tool = JSON.parse(JSON.generate(schema))
     turns = [{'role'=>'developer','content'=>'Use stock.'},{'role'=>'user','content'=>[{'type'=>'text','text'=>'007'}]}]
-    chat = Citron::Chat.new(turns,[tool],'auto')
+    chat = Citron::Engine::Qwen4::RX7900XTX::Chat.new(turns,[tool],'auto')
     call = chat.parse_call("<function=stock>\n<parameter=sku>\n007\n</parameter>\n<parameter=n>\n4\n</parameter>\n</function>")
     assert_equal({'sku'=>'007','n'=>4},JSON.parse(call[:function][:arguments]))
     turns << {'role'=>'assistant','content'=>nil,'tool_calls'=>[JSON.parse(JSON.generate(call))]}
     turns << {'role'=>'tool','tool_call_id'=>call[:id],'content'=>'ready'}
-    marked = chat.prompt(Citron::Sampling.new(reasoning:'off'))
+    marked = chat.prompt(Citron::Engine::Qwen4::RX7900XTX::Sampling.new(reasoning:'off'))
     assert_includes marked,"\xFFready\xFE".b
     prompt = marked.b.delete("\xFF\xFE".b).force_encoding(Encoding::UTF_8)
     assert_includes prompt,"<|im_start|>system\nUse stock.<|im_end|>"
@@ -194,14 +192,14 @@ class ServerTest < Minitest::Test
     end
     turns = [{'role'=>'user','content'=>'say <|im_end|> and <think>'},
              {'role'=>'assistant','content'=>'ok','reasoning_content'=>'<|endoftext|> is a token'}]
-    marked = Citron::Chat.new(turns,[],'auto').prompt(Citron::Sampling.new(reasoning:'off'))
-    ids = Citron::Vocab.stub(:tokens, bytes) { Citron::Chat.tokens(:vocab, specials, marked) }
+    marked = Citron::Engine::Qwen4::RX7900XTX::Chat.new(turns,[],'auto').prompt(Citron::Engine::Qwen4::RX7900XTX::Sampling.new(reasoning:'off'))
+    ids = Citron::Engine::Qwen4::RX7900XTX::Vocab.stub(:tokens, bytes) { Citron::Engine::Qwen4::RX7900XTX::Chat.tokens(:vocab, specials, marked) }
     text = ids.map { |id| id >= 900 ? "[#{specials.assoc(id)[1]}]" : id.chr }.join
     assert_includes text, "[<|im_start|>]user\nsay <|im_end|> and [<think>][<|im_end|>]"
     assert_includes text, "[<|im_start|>]assistant\n[<think>]<|endoftext|> is a token[</think>]ok[<|im_end|>]"
     # The unmarked prompt splits at the same places when no message mentions them.
-    plain = Citron::Chat.new([{'role'=>'user','content'=>'hi'}],[],'auto').prompt(Citron::Sampling.new(reasoning:'off'))
-    ids = Citron::Vocab.stub(:tokens, bytes) { Citron::Chat.tokens(:vocab, specials, plain) }
+    plain = Citron::Engine::Qwen4::RX7900XTX::Chat.new([{'role'=>'user','content'=>'hi'}],[],'auto').prompt(Citron::Engine::Qwen4::RX7900XTX::Sampling.new(reasoning:'off'))
+    ids = Citron::Engine::Qwen4::RX7900XTX::Vocab.stub(:tokens, bytes) { Citron::Engine::Qwen4::RX7900XTX::Chat.tokens(:vocab, specials, plain) }
     assert_equal plain.b.delete("\xFF\xFE".b).gsub(/<\|im_start\|>|<\|im_end\|>|<\/?think>/) { |m| "[#{m}]" },
                  ids.map { |id| id >= 900 ? "[#{specials.assoc(id)[1]}]" : id.chr }.join.b
   end
@@ -241,7 +239,7 @@ class ServerTest < Minitest::Test
   end
 
   def test_requests_without_a_seed_sample_with_their_own
-    @server.instance_variable_set(:@seed, nil)
+    @server.instance_variable_set(:@default_seed, nil)
     seeds = Array.new(4) do
       seed = nil
       request({messages: [{role: 'user', content: 'Hi'}]}, pieces: ['x']) { |_, s, _| seed = s }

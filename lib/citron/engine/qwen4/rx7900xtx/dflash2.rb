@@ -1,7 +1,8 @@
+require_relative 'base'
 require_relative 'qwen4_verifier'
 require_relative 'draft_graph'
 
-module Citron
+class Citron::Engine::Qwen4::RX7900XTX
   module DFlash2
     # For greedy decoding, estimate the chance of reaching each proposal and
     # trade the expected committed prefix against the measured whole-round cost.

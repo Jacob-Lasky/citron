@@ -1,7 +1,8 @@
+require_relative 'base'
 require_relative 'qwen4_prompt_graph'
 require_relative 'dflash2'
 
-module Citron
+class Citron::Engine::Qwen4::RX7900XTX
   module Generation
     extend self
 

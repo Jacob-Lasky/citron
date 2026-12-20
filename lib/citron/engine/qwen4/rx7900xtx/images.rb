@@ -1,8 +1,9 @@
+require_relative 'base'
 require 'digest'
 require 'etc'
 require_relative 'native'
 
-module Citron
+class Citron::Engine::Qwen4::RX7900XTX
   # Images encoded with the model's mmproj. In a prompt, each image token has
   # a negative ID that is unique per image and token, so that prompt reuse
   # compares images by content. The model sees <|image_pad|> in their place.

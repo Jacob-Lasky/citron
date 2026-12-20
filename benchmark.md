@@ -63,7 +63,7 @@ At `e5cbe3f`, a single RX 7900 XTX served the IQ3_XXS Python prompt with 65,024 
 | Ordinary | 14.808 s | 0.319 s | 65,023 |
 | Adaptive DFlash2 (Q8_0) | 16.706 s | 0.294 s | 65,023 |
 
-To reproduce, start `bin/citron --listen 8080 --model "$model"`, adding `--draft "$draft_gguf"` for DFlash2. POST the frozen Python prompt from `build/verifier/strata-code.prompt` verbatim to `/v1/completions` with `prompt_cache_key` set to `A`, `temperature` and `presence_penalty` set to zero, and `max_tokens` set to 20. Send three short prompts with keys `B`, `C`, and `D` to park A. Time the original A request again, then repeat it with `cache_prompt` set to `false` for the full-prefill control. The default session count and host memory budget were used in both modes.
+To reproduce, start `../citron/bin/citron -I lib -e Qwen4/RX7900XTX --listen 8080 --model "$model"`, adding `--draft "$draft_gguf"` for DFlash2. POST the frozen Python prompt from `build/verifier/strata-code.prompt` verbatim to `/v1/completions` with `prompt_cache_key` set to `A`, `temperature` and `presence_penalty` set to zero, and `max_tokens` set to 20. Send three short prompts with keys `B`, `C`, and `D` to park A. Time the original A request again, then repeat it with `cache_prompt` set to `false` for the full-prefill control. The default session count and host memory budget were used in both modes.
 
 ## IQ3_XXS with 261,673 input tokens in a 256K window
 
@@ -182,7 +182,7 @@ The following Python runs used the same card, prompt, greedy sampler, Q8 drafter
 
 Both current runs reached the first token sooner and needed more target rounds to emit the same number of tokens. Earlier native runs reached 261.87 on IQ3 and 250.91 on Q4 with the same respective answers and round counts as the rebuilt earlier version. The current Q4 run at 512 repeated at 231.62 TG, with the same output and 64 rounds, averaging 14.66 ms in verification. The 117.90 TG run alone overstates the effect of changing revisions.
 
-`--batch` sets the maximum number of known prompt tokens per prefill pass. During TG the target verifies the anchor plus the proposals actually made in that round. With four proposals, the verifier selects its five-position schedule even if prefill used 512 or 4,096 positions. [Prompt batch selection](lib/citron/qwen4.rb) · [Verification width selection](lib/citron/qwen4_verifier.rb)
+`--batch` sets the maximum number of known prompt tokens per prefill pass. During TG the target verifies the anchor plus the proposals actually made in that round. With four proposals, the verifier selects its five-position schedule even if prefill used 512 or 4,096 positions. [Prompt batch selection](lib/citron/engine/qwen4/rx7900xtx/qwen4.rb) · [Verification width selection](lib/citron/engine/qwen4/rx7900xtx/qwen4_verifier.rb)
 
 Two Q4 Python controls isolated the continuation and timing effects.
 
@@ -224,7 +224,7 @@ The matrix kernel narrows its multiply operands to FP16 and accumulates in FP32.
 
 To reproduce earlier greedy DFlash2 measurements in this document, select `--dflash2 cutoff`.
 
-`bin/citron-bench dflash --prompt python --trial 1` uses adaptive verification by default for greedy generation. For an explicit selection use `--dflash2 adaptive`, `--dflash2 cutoff` or `--dflash2 off` in place of the positional mode. The direct `bin/citron --draft FILE` runner accepts `--no-dflash2-adaptive` to select the cutoff policy. Sampled DFlash2 defaults to cutoff. The drafter computes its usual eight-position block once. Each candidate prefix earns one token for the anchor plus one for each consecutive correct proposal. The controller estimates that yield by multiplying conditional acceptance probabilities along the proposed path, then divides by the measured cost of a complete round at that width. It verifies the prefix with the highest estimated tokens per second.
+`bin/citron-bench dflash --prompt python --trial 1` uses adaptive verification by default for greedy generation. For an explicit selection use `--dflash2 adaptive`, `--dflash2 cutoff` or `--dflash2 off` in place of the positional mode. The direct `bin/citron-engine --draft FILE` runner accepts `--no-dflash2-adaptive` to select the cutoff policy. Sampled DFlash2 defaults to cutoff. The drafter computes its usual eight-position block once. Each candidate prefix earns one token for the anchor plus one for each consecutive correct proposal. The controller estimates that yield by multiplying conditional acceptance probabilities along the proposed path, then divides by the measured cost of a complete round at that width. It verifies the prefix with the highest estimated tokens per second.
 
 The first 12 rounds use the baseline confidence cutoff of 0.35. The controller calibrates forecast confidence in eight bins, with six prior observations weighted by forecast confidence and a 0.97 decay per round. It updates acceptance only through the first rejected proposal. Timing estimates start from the earlier Q4 width replay and update from the current request. The policy can extend a prefix past the first low-confidence token or shorten one that passed the cutoff. It allocates no additional GPU buffers.
 
@@ -754,7 +754,7 @@ All five continuations matched their controls byte for byte, including the 302-t
 
 Ordinary Qwen4 prefill uses 768 input tokens per batch for long prompts. Each layer groups its actual top-eight expert assignments on the GPU. Each nonempty segment contains at most 64 assignments to one expert, and every assignment carries its original slot. Gate/up and down reuse the same ordering. A workgroup unpacks two output channels’ compact weights into registers once per segment and consumes the corresponding Q8 inputs four assignments at a time. The output goes directly to each original slot for the eight-expert reduction. [Expert grouping](shaders/qwen4_ops.glsl) · [Routed projection](shaders/qwen4_segment_prompt.comp)
 
-For dense and shared-expert projections, each lane holds its assigned quantized blocks across 32 or 64 prompt positions. Panel dimensions depend on the input width. In a 256-position GPU replay with actual model weights, the 2,048 × 12,288 Q5_K projection fell from 0.425 to 0.312 ms and the 4,096 × 2,048 IQ4_XS projection from 0.420 to 0.281 ms. The existing wave32 integer matrix kernel still handles the large 2,048-column IQ4_XS projections. [Panel shader](shaders/qwen4_panel_prompt.comp) · [Shape selection](lib/citron/qwen4.rb)
+For dense and shared-expert projections, each lane holds its assigned quantized blocks across 32 or 64 prompt positions. Panel dimensions depend on the input width. In a 256-position GPU replay with actual model weights, the 2,048 × 12,288 Q5_K projection fell from 0.425 to 0.312 ms and the 4,096 × 2,048 IQ4_XS projection from 0.420 to 0.281 ms. The existing wave32 integer matrix kernel still handles the large 2,048-column IQ4_XS projections. [Panel shader](shaders/qwen4_panel_prompt.comp) · [Shape selection](lib/citron/engine/qwen4/rx7900xtx/qwen4.rb)
 
 | Runner and prompt | Input tokens | Seconds to first token | Input tokens/s | Emitted tokens/s after first |
 |---|---:|---:|---:|---:|
@@ -772,7 +772,7 @@ A layer-7 replay evaluated all 65,536 real expert assignments from the first 8,1
 
 In the last full 768-token RFC batch, GPU timestamps totaled 56.5 ms for the routed projections and 102.8 ms for the dense and shared-expert projections. The latter included 25.5 ms on the checkpoint’s BF16 projections. Pool scoring, cutoff selection and sparse attention took another 75.4 ms. Reaching 5,900 input tokens/s allows 130.2 ms for the entire batch. The routed and dense projections together already exceed that budget.
 
-Reusing sparse-attention scratch across layers and allocating larger overlapping intermediates first made room for the wider batch. With the initial paired projection kernels alone, a batch-width sweep over the 53,145-token RFC took 23.905, 23.086 and 25.317 s at 512, 768 and 1,024 tokens respectively. The corresponding target device arenas measured 16.503, 16.650 and 16.832 GiB. Every width reproduced the reference answer. [Arena allocation](lib/citron/qwen4_prompt_graph.rb)
+Reusing sparse-attention scratch across layers and allocating larger overlapping intermediates first made room for the wider batch. With the initial paired projection kernels alone, a batch-width sweep over the 53,145-token RFC took 23.905, 23.086 and 25.317 s at 512, 768 and 1,024 tokens respectively. The corresponding target device arenas measured 16.503, 16.650 and 16.832 GiB. Every width reproduced the reference answer. [Arena allocation](lib/citron/engine/qwen4/rx7900xtx/qwen4_prompt_graph.rb)
 
 ## Compact integer matrix prefill on the RX 7900 XTX
 
@@ -817,7 +817,7 @@ The full prose prompt produced its previous 1,209-token answer, and the DFlash2 
 
 ## Routing batch size and matrix throughput
 
-Ordinary generation groups up to eight layers in one Vulkan arena so they reuse the same token-local storage. Intermediate layer outputs can be recycled after their last consumer. The diagnostic runner can still retain them. At 512 input tokens per batch the routed projections reuse each compact weight tile across eight assignments. When fewer than 512 tokens remain, the runner processes exact groups of 32 and leaves the final positions for scalar replay. This preserves causal and recurrent state without padding. For a 262,144-token allocation the target arenas fell from 17.609 to 17.471 GiB and host transfer buffers grew from 10.01 to 20.01 MiB. Resident weights remained at 13.060 GiB. [Prompt runner](bin/citron) · [Arena and tail schedule](lib/citron/qwen4_prompt_graph.rb)
+Ordinary generation groups up to eight layers in one Vulkan arena so they reuse the same token-local storage. Intermediate layer outputs can be recycled after their last consumer. The diagnostic runner can still retain them. At 512 input tokens per batch the routed projections reuse each compact weight tile across eight assignments. When fewer than 512 tokens remain, the runner processes exact groups of 32 and leaves the final positions for scalar replay. This preserves causal and recurrent state without padding. For a 262,144-token allocation the target arenas fell from 17.609 to 17.471 GiB and host transfer buffers grew from 10.01 to 20.01 MiB. Resident weights remained at 13.060 GiB. [Prompt runner](bin/citron-engine) · [Arena and tail schedule](lib/citron/engine/qwen4/rx7900xtx/qwen4_prompt_graph.rb)
 
 | Ordinary prefill on one 7900 XTX | Input tokens | Time to first output (s) | Input tokens/s | Verified continuation |
 |---|---:|---:|---:|---|
@@ -965,8 +965,8 @@ These historical BF16 commands use the earlier llama.cpp-backed runner, availabl
 export MESA_VK_DEVICE_SELECT='1002:744c!'
 rake
 diagnostics/prepare-dflash2 "$draft_gguf" "$model" build/dflash2-shared.gguf
-bin/citron --seed 42 --draft build/dflash2-shared.gguf --model "$model" --max-output-tokens 2048 < build/qwen4/prose.prompt
-bin/citron --seed 42 --draft build/dflash2-shared.gguf --model "$model" --max-output-tokens 1024 < build/qwen4/code.prompt
+bin/citron-engine --seed 42 --draft build/dflash2-shared.gguf --model "$model" --max-output-tokens 2048 < build/qwen4/prose.prompt
+bin/citron-engine --seed 42 --draft build/dflash2-shared.gguf --model "$model" --max-output-tokens 1024 < build/qwen4/code.prompt
 diagnostics/bench-qwen4-verifier "$model" build/qwen4/code.prompt
 rake diagnostics
 diagnostics/bench-read-bandwidth
@@ -1028,7 +1028,7 @@ for task in prose code; do
     examples/qwen4-reading-prompt build/qwen4/rfc9113.txt build/qwen4/http2_common.h "$task" > "$prompt"
     limit=512
     if [ "$task" = prose ]; then limit=2048; fi
-    bin/citron --seed 42 --temperature 1 --top-k 20 --top-p 0.95 --context-size 262144 --model "$model" --max-output-tokens "$limit" < "$prompt"
+    bin/citron-engine --seed 42 --temperature 1 --top-k 20 --top-p 0.95 --context-size 262144 --model "$model" --max-output-tokens "$limit" < "$prompt"
     "$llama" -m "$model" -bf "$prompt" --no-escape -no-cnv --no-display-prompt --simple-io --color off \
         -ngl 99 -ctk q8_0 -ctv q8_0 -c 262144 --temp 1 --top-k 20 --top-p 0.95 --min-p 0 \
         --repeat-penalty 1 --seed 42 -n "$limit" --no-warmup --perf

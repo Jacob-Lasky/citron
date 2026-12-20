@@ -1,7 +1,8 @@
+require_relative 'base'
 require_relative 'gguf'
 require_relative 'native'
 
-module Citron
+class Citron::Engine::Qwen4::RX7900XTX
   module Weights
     def self.loop_adapter(path)
       require 'digest'
