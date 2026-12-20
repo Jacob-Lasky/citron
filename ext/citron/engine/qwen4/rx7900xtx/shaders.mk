@@ -8,10 +8,10 @@ build:
 LLAMA_SRC = deps/llama.cpp
 all: build/iq-tables.bin build/langfix.bin
 
-build/langfix.bin: deps/qwen4-langfix/langfix_v4.pt ext/citron/langfix.rb | build
-	ruby ext/citron/langfix.rb $< $@
+build/langfix.bin: deps/qwen4-langfix/langfix_v4.pt ext/citron/engine/qwen4/rx7900xtx/langfix.rb | build
+	ruby ext/citron/engine/qwen4/rx7900xtx/langfix.rb $< $@
 
-build/iq-tables: ext/citron/iq-tables.c $(LLAMA_SRC)/ggml/src/ggml-common.h | build
+build/iq-tables: ext/citron/engine/qwen4/rx7900xtx/iq-tables.c $(LLAMA_SRC)/ggml/src/ggml-common.h | build
 	$(CC) $(CFLAGS) -I$(LLAMA_SRC)/ggml/src $< -o $@
 
 build/iq-tables.bin: build/iq-tables
@@ -260,9 +260,9 @@ $(addprefix build/workspace/,$(addsuffix .spv,$(PROMPT_OPERANDS))): shaders/prom
 	@mkdir -p $(@D)
 	glslc --target-env=vulkan1.3 -O -DSHARED_WORKSPACE $(ROUTER_FLAGS) $(filter %.comp,$^) -o $@
 
-build/workspace/%.spv: build/%.spv ext/citron/workspace-shader.rb
+build/workspace/%.spv: build/%.spv ext/citron/engine/qwen4/rx7900xtx/workspace-shader.rb
 	@mkdir -p $(@D)
-	ruby ext/citron/workspace-shader.rb $< $@
+	ruby ext/citron/engine/qwen4/rx7900xtx/workspace-shader.rb $< $@
 
 all: build/qwen4_sparse_gated.spv
 

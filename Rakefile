@@ -16,7 +16,7 @@ task native: :submodule do
   %w[RUBY_HEADER_DIR RUBY_ARCH_HEADER_DIR].each do |key|
     options << "-D#{key}=#{ENV.fetch(key)}" if ENV.key?(key)
   end
-  sh 'cmake', '-S', 'ext/citron', '-B', NATIVE_BUILD, '-DCMAKE_BUILD_TYPE=Release',
+  sh 'cmake', '-S', 'ext/citron/engine/qwen4/rx7900xtx', '-B', NATIVE_BUILD, '-DCMAKE_BUILD_TYPE=Release',
      "-DRUBY_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyhdrdir')}",
      "-DRUBY_ARCH_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyarchhdrdir')}",
      "-DRUBY_DLEXT=#{RbConfig::CONFIG.fetch('DLEXT')}", *options
@@ -25,7 +25,7 @@ end
 
 desc 'Compile Vulkan shaders and quantization tables'
 task shaders: :submodule do
-  sh 'make', '-f', 'ext/citron/shaders.mk', '-j', JOBS, 'all'
+  sh 'make', '-f', 'ext/citron/engine/qwen4/rx7900xtx/shaders.mk', '-j', JOBS, 'all'
 end
 
 desc 'Build Citron'

@@ -1,5 +1,5 @@
 require 'minitest/autorun'
-require_relative '../ext/citron/workspace-shader'
+require_relative '../ext/citron/engine/qwen4/rx7900xtx/workspace-shader'
 
 class WorkspaceShaderTest < Minitest::Test
   # A loop advances through the first tensor. A conditional can instead
