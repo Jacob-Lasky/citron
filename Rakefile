@@ -11,12 +11,13 @@ task :submodule do
 end
 
 desc 'Build the Ruby extension with statically linked llama.cpp and ggml'
+# GGML_NATIVE is explicit: gem install sets SOURCE_DATE_EPOCH, which turns it off.
 task native: :submodule do
   options = []
   %w[RUBY_HEADER_DIR RUBY_ARCH_HEADER_DIR].each do |key|
     options << "-D#{key}=#{ENV.fetch(key)}" if ENV.key?(key)
   end
-  sh 'cmake', '-S', 'ext/citron/engine/qwen4/rx7900xtx', '-B', NATIVE_BUILD, '-DCMAKE_BUILD_TYPE=Release',
+  sh 'cmake', '-S', 'ext/citron/engine/qwen4/rx7900xtx', '-B', NATIVE_BUILD, '-DCMAKE_BUILD_TYPE=Release', '-DGGML_NATIVE=ON',
      "-DRUBY_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyhdrdir')}",
      "-DRUBY_ARCH_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyarchhdrdir')}",
      "-DRUBY_DLEXT=#{RbConfig::CONFIG.fetch('DLEXT')}", *options
@@ -61,4 +62,19 @@ end
 desc 'Run the Ruby tests'
 task test: :native do
   Dir['test/*_test.rb'].sort.each { |file| ruby file }
+end
+
+ENGINE_EXT = 'ext/citron/engine/qwen4/rx7900xtx'
+
+desc 'Build the gem; it pins the committed submodule commits, which gem install fetches'
+task :gem do
+  pins = `git config -f .gitmodules --get-regexp '^submodule\\..*\\.path$'`.lines.map do |line|
+    key, path = line.split
+    url = `git config -f .gitmodules #{key.delete_suffix('.path')}.url`.strip
+    commit = `git rev-parse HEAD:#{path}`.strip
+    abort "No commit pinned for #{path}" unless commit.match?(/\A\h{40}\z/)
+    "#{path} #{url} #{commit}\n"
+  end
+  File.write("#{ENGINE_EXT}/submodules.pin", pins.join)
+  sh 'gem', 'build', 'citron-qwen4-rx7900xtx.gemspec'
 end

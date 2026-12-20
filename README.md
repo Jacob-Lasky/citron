@@ -19,6 +19,8 @@ Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compi
 
 This repository is the `Qwen4/RX7900XTX` engine. The `citron` command, its OpenAI-compatible server and the chat UI come from the [citron core repository](https://github.com/kazuho/citron). Clone it next to this checkout, so that the engine finds the core in `../citron` until the `citron` gem is installed.
 
+To install the engine as a gem instead, run `rake gem` here and `gem install citron-qwen4-rx7900xtx-0.1.0.gem`, with the `citron` gem from the core repository installed. Installing fetches the llama.cpp and LangFix commits this release pins, with Git and Git LFS, and builds the engine with the tools above. `citron -e Qwen4/RX7900XTX` then needs no `-I`.
+
 From this checkout, build the engine with the following commands. Run `rake chat_ui` in the core checkout to prepare the chat UI.
 
 ```sh
