@@ -24,8 +24,19 @@ class Citri::Engine::Qwen4::RX7900XTX
       raise 'unsupported DFlash2 architecture' unless expected.all? { |k,v| meta["dflash.#{k}"]==v } &&
         meta['general.architecture']=='dflash' && @taps.size==5 && @taps==@taps.uniq.sort &&
         (meta.fetch('dflash.attention.layer_norm_rms_epsilon')-1e-6).abs<1e-12 && [2,4,8].include?(width)
+      # A BF16 drafter loads as llama-quantize would convert it: matrices in
+      # Q8_0, the selector tables in BF16.
+      @sources = {}
+      if @model.tensors.fetch('fc.weight').type=='BF16'
+        tensors = @model.tensors.to_h do |name,t|
+          next [name,t] unless t.type=='BF16' && t.dims.size==2 && !name.start_with?('selector_')
+          @sources[name] = t
+          [name, GGUF::Tensor.new(t.name, t.dims, 'Q8_0', t.offset)]
+        end
+        @model = Struct.new(:path, :metadata, :tensors).new(@model.path, @model.metadata, tensors)
+      end
       unless @model.tensors.fetch('fc.weight').type=='Q8_0'
-        raise ArgumentError, 'Citri DFlash2 requires a Q8_0 drafter with BF16 selector tables'
+        raise ArgumentError, 'Citri DFlash2 requires a Q8_0 or BF16 drafter'
       end
       @vocab = meta.fetch('tokenizer.ggml.tokens').fetch(:array_length)
       raise 'invalid draft vocabulary' unless @vocab.between?(16,262140) && (@vocab%4).zero? && @mask.between?(0,@vocab-1)
@@ -86,7 +97,7 @@ class Citri::Engine::Qwen4::RX7900XTX
             end
             t = @model.tensors.fetch(name)
             compact = %w[Q8_0 Q6_K].include?(t.type)
-            Weights.load(io,t,upload+offset*4,false,tile_words:compact ? :compact : nil)
+            Weights.load(io,t,upload+offset*4,false,tile_words:compact ? :compact : nil,source:@sources[name])
           end
         end
         @embedding = Weights::MappedRows.new(@embedding_model.path,@embedding_model.tensors.fetch('token_embd.weight'))

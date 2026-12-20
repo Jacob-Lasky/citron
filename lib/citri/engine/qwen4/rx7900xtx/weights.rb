@@ -31,11 +31,14 @@ class Citri::Engine::Qwen4::RX7900XTX
       data
     end
 
-    def self.load(io, tensor, dest, expand, tile_words: nil)
-      io.seek(tensor.offset)
+    # source: a BF16 tensor whose rows are quantized to tensor's Q8_0 on the way.
+    def self.load(io, tensor, dest, expand, tile_words: nil, source: nil)
+      io.seek((source || tensor).offset)
       cols = tensor.dims.first
       rows = tensor.dims.drop(1).reduce(1, :*)
       stride = row_size(tensor)
+      read_stride = source ? row_size(source) : stride
+      quantized = String.new(encoding: Encoding::BINARY) if source
       # Amortize parallel tile packing across a few MiB of input per read.
       weights_per_chunk = tile_words ? 4 * 1024**2 : 524288
       chunk = [1, weights_per_chunk / cols].max
@@ -47,7 +50,12 @@ class Citri::Engine::Qwen4::RX7900XTX
       buffer = String.new(encoding: Encoding::BINARY)
       (0...rows).step(chunk) do |start|
         count = [chunk, rows - start].min
-        data = read_exact(io, count * stride, buffer)
+        data = read_exact(io, count * read_stride, buffer)
+        if source
+          quantized.replace("\0" * (count * stride)) unless quantized.bytesize == count * stride
+          bf16_to_q8_0(data, quantized, count * cols)
+          data = quantized
+        end
         if tile_words == :half_planes
           bf16_planes(data, dest + start*stride, count*cols)
         elsif tile_words == :compact

@@ -9,3 +9,4 @@ rescue LoadError
   retry
 end
 require 'citri/prompt_cache'
+require 'citri/hf_cache'

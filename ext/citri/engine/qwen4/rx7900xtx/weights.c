@@ -44,6 +44,24 @@ static VALUE fp16_row(VALUE self, VALUE src, VALUE dest, VALUE count) {
     return Qnil;
 }
 
+// BF16 rows to Q8_0 as llama-quantize writes them: through F32, with
+// ggml's reference quantizer (quantize_q8_0 calls the same routine).
+static VALUE bf16_to_q8_0(VALUE self, VALUE src, VALUE dest, VALUE count) {
+    size_t n = NUM2SIZET(count);
+    if (n % QK8_0) rb_raise(rb_eArgError, "BF16 rows must hold whole Q8_0 blocks");
+    const ggml_bf16_t *in = citri_buffer_input(src, n * sizeof(ggml_bf16_t));
+    block_q8_0 *out = citri_buffer_output(dest, n / QK8_0 * sizeof(block_q8_0));
+    const size_t span = 64 * QK8_0;
+    #pragma omp parallel for schedule(static)
+    for (size_t first = 0; first < n; first += span) {
+        float block[64 * QK8_0];
+        size_t m = n - first < span ? n - first : span;
+        ggml_bf16_to_fp32_row(in + first, block, m);
+        quantize_row_q8_0_ref(block, out + first / QK8_0, m);
+    }
+    return Qnil;
+}
+
 static VALUE bf16_planes(VALUE self, VALUE src, VALUE dest, VALUE count) {
     unsigned n = NUM2UINT(count);
     if (n % 1024) rb_raise(rb_eArgError, "incomplete BF16 tile");
@@ -106,6 +124,7 @@ void citri_init_weights(VALUE citri) {
     rb_define_singleton_method(mod, "dequantize", dequantize, 4);
     rb_define_singleton_method(mod, "ggml_fp32_to_fp16_row", fp16_row, 3);
     rb_define_singleton_method(mod, "bf16_planes", bf16_planes, 3);
+    rb_define_singleton_method(mod, "bf16_to_q8_0", bf16_to_q8_0, 3);
     rb_define_singleton_method(mod, "compact_tiles", compact, 5);
     rb_define_singleton_method(mod, "map_weights", map, 2);
     rb_define_singleton_method(mod, "unmap_weights", unmap, 1);
