@@ -40,7 +40,7 @@ class PromptCacheTest < Minitest::Test
 
   def test_prefill_batch_is_the_same_for_every_model
     assert_equal 4096, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch
-    assert_equal 2048, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(looped: true)
+    assert_equal 128, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(looped: true)
   end
 
   def test_batches_are_powers_of_two

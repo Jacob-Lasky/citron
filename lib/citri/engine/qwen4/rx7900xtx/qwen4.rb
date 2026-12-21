@@ -19,10 +19,10 @@ class Citri::Engine::Qwen4::RX7900XTX
     attr_reader :ple_input, :rope_input
 
     # Prompt batch rows, the same for every model and decoder. The three-pass
-    # adapter's two extra passes keep their own K/V and recurrent state, and at
-    # a 256K context 4096 rows do not fit with them, so it uses 2048.
+    # adapter's two extra passes keep their own K/V and recurrent state; it
+    # keeps 128 rows, which leave the most memory free at a 256K context.
     PREFILL_BATCH = 4096
-    LOOPED_PREFILL_BATCH = 2048
+    LOOPED_PREFILL_BATCH = 128
     def self.prefill_batch(looped: nil) = looped ? LOOPED_PREFILL_BATCH : PREFILL_BATCH
 
     def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRI_SPLIT_FFN'), **kwargs)
