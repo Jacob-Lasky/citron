@@ -31,7 +31,7 @@ begin
 ensure
   Citri::Engine::Qwen4::RX7900XTX::Vocab.close(vocab)
 end
-batch ||= Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(ids.size,model:model,capacity:capacity,verifier:true,looped:adapter)
+batch ||= Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(looped:adapter)
 widths = (1..8).to_a
 cases = widths.flat_map { |w| [0,w/2,w-1,w].uniq.map { |keep| [w,keep] } }
 reference = []

@@ -51,7 +51,7 @@ class Citri::Engine::Qwen4::RX7900XTX
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
       return if available.zero?
       limit = [limit || capacity, available].min
-      batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
+      batch = prefill_batch || Qwen4.prefill_batch(looped: looped)
       looped = Weights.loop_adapter(looped) if looped
       if draft
         speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)

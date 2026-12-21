@@ -18,26 +18,12 @@ class Citri::Engine::Qwen4::RX7900XTX
     BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     attr_reader :ple_input, :rope_input
 
-    def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
-      return 32 if tokens < 4096
-      # Leave room for the two extra passes' KV and recurrent state at 256K.
-      return 128 if looped
-      if tokens >= 32_768 && model &&
-         model.metadata['general.file_type'] == 23 &&
-         model.metadata.values_at('qwen4exp.embedding_length','qwen4exp.expert_feed_forward_length',
-                                  'qwen4exp.expert_count','qwen4exp.expert_used_count') == [2048,512,256,8] &&
-         model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ2_XXS' &&
-         model.tensors['blk.0.ffn_down_exps.weight']&.type == 'IQ3_S'
-        return 4096
-      end
-      if model && capacity && capacity <= 65_536 && tokens >= 32_768 &&
-         model.metadata['general.file_type'] == 15 && model.metadata['general.name'] == 'Qwen4-35B-A3B' &&
-         model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ4_XS' &&
-         model.tensors['blk.0.ffn_down_exps.weight']&.type == 'Q5_K'
-        return 4096
-      end
-      verifier ? 512 : 768
-    end
+    # Prompt batch rows, the same for every model and decoder. The three-pass
+    # adapter's two extra passes keep their own K/V and recurrent state, and at
+    # a 256K context 4096 rows do not fit with them, so it uses 2048.
+    PREFILL_BATCH = 4096
+    LOOPED_PREFILL_BATCH = 2048
+    def self.prefill_batch(looped: nil) = looped ? LOOPED_PREFILL_BATCH : PREFILL_BATCH
 
     def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRI_SPLIT_FFN'), **kwargs)
       raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)

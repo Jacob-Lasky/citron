@@ -38,18 +38,9 @@ class PromptCacheTest < Minitest::Test
     @sampling = Citri::Engine::Qwen4::RX7900XTX::Sampling.new
   end
 
-  def test_wide_prefill_uses_expert_geometry_not_display_name
-    meta = {'general.file_type'=>23, 'general.name'=>'Bf16', 'qwen4exp.embedding_length'=>2048,
-            'qwen4exp.expert_feed_forward_length'=>512, 'qwen4exp.expert_count'=>256, 'qwen4exp.expert_used_count'=>8}
-    tensor = Struct.new(:type)
-    model = Struct.new(:metadata,:tensors).new(meta, {'blk.0.ffn_gate_exps.weight'=>tensor.new('IQ2_XXS'),
-                                                     'blk.0.ffn_down_exps.weight'=>tensor.new('IQ3_S')})
-    assert_equal 768, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(32767,model:model)
-    assert_equal 4096, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(32768,model:model)
-    assert_equal 4096, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(262144,model:model,verifier:true)
-    assert_equal 128, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(65536,model:model,looped:true)
-    meta['qwen4exp.expert_count'] = 128
-    assert_equal 512, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(65536,model:model,verifier:true)
+  def test_prefill_batch_is_the_same_for_every_model
+    assert_equal 4096, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch
+    assert_equal 2048, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(looped: true)
   end
 
   def test_vulkan_kv_chunks

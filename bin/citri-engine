@@ -41,7 +41,7 @@ parser = OptionParser.new do |opts|
 
   opts.separator ''
   opts.separator 'Stdin generation options'
-  opts.on('--prefill-batch N', Integer, 'Prompt batch width (default automatic)') { |v| generation_options[:prefill_batch] = v }
+  opts.on('--prefill-batch N', Integer, 'Prompt batch width (default 4096, or 2048 with --looped)') { |v| generation_options[:prefill_batch] = v }
   opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| generation_options[:dflash2_confidence] = v }
   opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2, 4 or 8 (default 8)') { |v| generation_options[:dflash2_width] = v }
   opts.on('--[no-]dflash2-adaptive', 'Adaptive verification (default on for greedy, off for sampling)') { |v| generation_options[:dflash2_adaptive] = v }
