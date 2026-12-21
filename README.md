@@ -1,10 +1,10 @@
-**Ports to other hardware, including macOS, are available; see the [wiki](https://github.com/kazuho/citri-qwen4-rx7900xtx/wiki).**
+**Citron has become [Citri](https://github.com/kazuho/citri): a runtime, and engines that each run one model on one kind of hardware, distributed as RubyGems. This repository, Citron's original home, now maintains the engine for Qwen4 on the Radeon RX 7900 XTX (`Qwen4/RX7900XTX`). See [#29](https://github.com/kazuho/citri-qwen4-rx7900xtx/issues/29) for the migration.**
 
-# Citri
+**Engines for other hardware, including macOS, are listed on the [Citri wiki](https://github.com/kazuho/citri/wiki).**
 
-Citri was called Citron until December 2026, and this repository was its home; it is now the Qwen4/RX7900XTX engine, and the core moved to [citri](https://github.com/kazuho/citri).
+# Citri for Qwen4 on RX 7900 XTX
 
-Citri is a Ruby inference engine designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,144 tokens shared by the prompt and response). Other RDNA3 cards are supported, provided that they have enough memory.
+This engine is designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,144 tokens shared by the prompt and response). Other RDNA3 cards are supported, provided that they have enough memory.
 
 At commit `595609a`, Citri achieved the following throughput (tokens/s) with 65,024-token prompts in its default 256K window.
 
@@ -89,6 +89,6 @@ For benchmarks and profiling, `bin/citri-engine` runs one generation in this eng
 
 ### Any plan to support other models or video cards?
 
-No. But you can fork the repository and have an AI agent adjust the code. Forks are listed on the [wiki](https://github.com/kazuho/citri-qwen4-rx7900xtx/wiki).
+No. But you can fork the repository and have an AI agent adjust the code. Forks are listed on the [Citri wiki](https://github.com/kazuho/citri/wiki).
 
 Citri takes a minimalist approach. It is easy for the agents to vibe code support for new models or GLSL shaders optimized for each deployment.
