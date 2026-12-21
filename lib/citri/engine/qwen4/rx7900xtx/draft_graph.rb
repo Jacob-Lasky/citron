@@ -8,6 +8,8 @@ class Citri::Engine::Qwen4::RX7900XTX
   class DraftGraph
     SELECTOR_TABLES = %w[selector_predecessor.weight selector_successor.weight].freeze
     MATRIX_FORMAT = {'BF16'=>16, 'Q8_0'=>40, 'Q6_K'=>46}.freeze
+    # Rows of the feature injection schedules.
+    INJECTIONS = [8,32].freeze
     attr_reader :taps
 
     def initialize(path,width,target:nil)
@@ -127,8 +129,8 @@ class Citri::Engine::Qwen4::RX7900XTX
           @gpu_times = "\0" * (@forecast_labels.size*8)
         end
         Compute.check(Compute.finish(ctx))
-        [8,32].each_with_index do |batch,i|
-          Compute.check(Compute.begin_extra(ctx,i))
+        INJECTIONS.each do |batch|
+          Compute.check(Compute.begin_extra(ctx,Compute::Mode.inject(batch)))
           record_injection(batch)
           Compute.check(Compute.finish(ctx))
         end
@@ -151,7 +153,7 @@ class Citri::Engine::Qwen4::RX7900XTX
       raise 'nonconsecutive draft features' if @next_pos && pos!=@next_pos
       @first ||= pos
       @host[@inject_params*4,16] = [pos,n,@first,source_row].pack('L4')
-      mode = n<=8 ? 2 : 3
+      mode = Compute::Mode.inject(INJECTIONS.find { |rows| n <= rows })
       if defer
         @pending_injection = mode
       else
@@ -170,7 +172,7 @@ class Citri::Engine::Qwen4::RX7900XTX
 
     def snapshot
       flush_injection
-      Compute.check(Compute.run_chain(@chain,1,Compute::SAVE_STATE))
+      Compute.check(Compute.run_chain(@chain,1,Compute::Mode::STATE_OUT))
       [Compute.read_state(@host,@state_ranges),[@first,@next_pos]]
     end
 
@@ -179,7 +181,7 @@ class Citri::Engine::Qwen4::RX7900XTX
       @pending_injection = nil
       return unless data
       Compute.write_state(@host,@state_ranges,data)
-      Compute.check(Compute.run_chain(@chain,1,Compute::LOAD_STATE))
+      Compute.check(Compute.run_chain(@chain,1,Compute::Mode::STATE_IN))
     end
 
     def lattice(pos,anchor)
@@ -190,7 +192,7 @@ class Citri::Engine::Qwen4::RX7900XTX
         Compute.check(Compute.run_draft(@ctx,@pending_injection))
         @pending_injection = nil
       else
-        Compute.check(Compute.run_chain(@chain,1,0))
+        Compute.check(Compute.run_chain(@chain,1,Compute::Mode::DECODE))
       end
       if @gpu_times
         count = Compute.last_times(@ctx,@gpu_times,@forecast_labels.size)

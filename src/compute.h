@@ -2,6 +2,27 @@
 #include <vulkan/vulkan.h>
 
 typedef struct Compute Compute;
+
+/* A mode names one recorded schedule: its kind in the top 8 bits and a
+ * subtype in the low 24. */
+typedef uint32_t CitriMode;
+enum {
+    CITRI_PREFILL = 0,   /* 2^subtype rows (0 to 12); subtype 0 is decode */
+    CITRI_VERIFY = 1,    /* verification of subtype rows (2 to 8) */
+    CITRI_COMMIT = 2,    /* commit after subtype accepted rows (1 to 8) */
+    CITRI_SAVE = 3,      /* verification's state snapshot */
+    CITRI_RESTORE = 4,
+    CITRI_FEATURES = 5,  /* prompt-feature readback */
+    CITRI_STATE_OUT = 6, /* prompt-cache state transfers */
+    CITRI_STATE_IN = 7,
+    CITRI_INJECT = 8,    /* drafter feature injection of 2^subtype rows */
+    CITRI_KINDS,
+    CITRI_NONE = 0xff    /* no schedule (an optional restore) */
+};
+#define CITRI_SUBTYPES 13
+#define CITRI_MODE(kind, subtype) (((CitriMode)(kind) << 24) | (CitriMode)(subtype))
+#define CITRI_MODE_KIND(mode) ((mode) >> 24)
+#define CITRI_MODE_SUBTYPE(mode) ((mode) & 0xffffff)
 void citri_free(Compute *c);
 void citri_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_mask);
 int citri_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values);
@@ -31,9 +52,9 @@ int citri_last_times(Compute *c, double *ms, uint32_t capacity);
 int citri_last_ticks(Compute *c, double *ns, uint32_t capacity);
 int citri_bind_shared_buffer(Compute *dst, uint32_t binding, Compute *src);
 void citri_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, uint32_t bytes);
-int citri_begin_prompt(Compute *c);
-int citri_begin_extra(Compute *c, unsigned slot);
+int citri_begin_prompt(Compute *c, CitriMode mode);
+int citri_begin_extra(Compute *c, CitriMode mode);
 void citri_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count);
-int citri_run_chain(Compute **groups, uint32_t count, int mode);
-int citri_run_draft(Compute *c, uint32_t inject_mode);
-int citri_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint);
+int citri_run_chain(Compute **groups, uint32_t count, CitriMode mode);
+int citri_run_draft(Compute *c, CitriMode inject);
+int citri_run_target(Compute **groups, uint32_t count, int head, CitriMode mode, CitriMode restore, int checkpoint);

@@ -80,11 +80,10 @@ class Citri::Engine::Qwen4::RX7900XTX
     attr_reader :scratch_bytes, :tail_modes
 
     # Tail schedules: the powers of two below the batch, so that any remainder
-    # takes each at most once, whatever the prompt. The values are command
-    # slots (modes).
-    TAILS = [[2048,28],[1024,26],[512,29],[256,27],[128,30],[64,25],[32,14],[16,20],[8,21],[4,31],[2,32]].freeze
-
-    def self.tail_modes(batch) = TAILS.select { |width,_| width < batch }
+    # takes each at most once, whatever the prompt; one row is decode.
+    def self.tail_modes(batch)
+      (1..Compute::SUBTYPES-1).map { |n| 1 << n }.select { |width| width < batch }.reverse.map { |width| [width,Compute::Mode.prefill(width)] }
+    end
 
     def initialize(model,layers,capacity,batch:,adapter:nil,pass:0,**options)
       @tail_modes = self.class.tail_modes(batch)
@@ -160,7 +159,7 @@ class Citri::Engine::Qwen4::RX7900XTX
 
     def record_extra_schedules(ctx,previous,readback)
       @tails&.each do |mode,(width,_,_,dispatches)|
-        Compute.check(Compute.begin_extra(ctx,mode-2))
+        Compute.check(Compute.begin_extra(ctx,mode))
         record_prompt_rows(ctx,previous,width,dispatches)
         record_aux_outputs(ctx,width)
         Compute.output(ctx,@output*4,width*@output_size*4) if readback

@@ -87,7 +87,7 @@ class Citri::Engine::Qwen4::RX7900XTX
       File.join(ROOT, "build/#{dir}/#{name}.spv")
     end
 
-    def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil)
+    def run(resident: false, previous: nil, gpu_index: nil, readback: true, lifetime: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
       Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
         @ctx = ctx
@@ -152,16 +152,9 @@ class Citri::Engine::Qwen4::RX7900XTX
         Compute.output(ctx, @output * 4, @output_size * 4) if resident && readback
         Compute.check(Compute.finish(ctx))
         if @batch > 1
-          Compute.check(Compute.begin_prompt(ctx))
+          Compute.check(Compute.begin_prompt(ctx,Compute::Mode.prefill(@batch)))
           record_prompt_rows(ctx,previous,@batch,@prompt_dispatches)
           record_aux_outputs(ctx,@batch) if resident
-          Compute.check(Compute.finish(ctx))
-        end
-        if last_prompt_lane
-          Compute.check(Compute.begin_prompt(ctx))
-          Compute.link(ctx, previous.first, @input * 4, (previous.last + last_prompt_lane * @emb) * 4, input_width * 4)
-          record_scalar_grids(ctx)
-          Compute.output(ctx, @output * 4, @output_size * 4)
           Compute.check(Compute.finish(ctx))
         end
         record_extra_schedules(ctx, previous, readback) if resident

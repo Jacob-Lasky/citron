@@ -102,8 +102,8 @@ class PromptCacheTest < Minitest::Test
       widths, slots = modes.transpose
       assert_equal widths.uniq.sort.reverse, widths
       assert_equal slots.uniq, slots
-      assert slots.all? { |slot| slot.between?(2,32) }
-      assert_empty slots & [Citri::Engine::Qwen4::RX7900XTX::Compute::SAVE_STATE,Citri::Engine::Qwen4::RX7900XTX::Compute::LOAD_STATE]
+      mode = Citri::Engine::Qwen4::RX7900XTX::Compute::Mode
+      assert_equal widths.map { |w| mode.prefill(w) }, slots
       # Largest first, each at most once, leaves at most one token for the
       # one-row schedule.
       (0...batch).each do |n|

@@ -45,7 +45,7 @@ def capture(model, tokens)
           mem[graph.position*4,positions.bytesize] = positions
           mem[graph.ple_input*4,ple.bytesize] = ple if graph.ple_input
         end
-        Citri::Engine::Qwen4::RX7900XTX::Compute.check(Citri::Engine::Qwen4::RX7900XTX::Compute.run_chain(chain,2,1))
+        Citri::Engine::Qwen4::RX7900XTX::Compute.check(Citri::Engine::Qwen4::RX7900XTX::Compute.run_chain(chain,2,Citri::Engine::Qwen4::RX7900XTX::Compute::Mode.prefill(256)))
         b.ranges.each_with_index { |(addr,words),j| captured[j] << mem_b[addr*4,words*4] }
       end
     end

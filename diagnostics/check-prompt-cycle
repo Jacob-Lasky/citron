@@ -39,13 +39,13 @@ expected = {}
         rows = ids.map { |i| ple[sample.call(i)] }.join
         arena[graph.ple_input*4,rows.bytesize] = rows
         arena[graph.position*4,positions.bytesize] = positions
-        Citri::Engine::Qwen4::RX7900XTX::Compute.check(Citri::Engine::Qwen4::RX7900XTX::Compute.run_chain(chain, 1, step > 1 ? 1 : 0))
+        Citri::Engine::Qwen4::RX7900XTX::Compute.check(Citri::Engine::Qwen4::RX7900XTX::Compute.run_chain(chain, 1, step > 1 ? Citri::Engine::Qwen4::RX7900XTX::Compute::Mode.prefill(batch) : Citri::Engine::Qwen4::RX7900XTX::Compute::Mode::DECODE))
         pos += step
       end
       arena[graph.position*4,4] = [pos].pack('L')
       arena[graph.input*4,size] = vectors[sample.call(pos)]
       arena[graph.ple_input*4,ple.first.bytesize] = ple[sample.call(pos)]
-      Citri::Engine::Qwen4::RX7900XTX::Compute.check(Citri::Engine::Qwen4::RX7900XTX::Compute.run_chain(chain, 1, 0))
+      Citri::Engine::Qwen4::RX7900XTX::Compute.check(Citri::Engine::Qwen4::RX7900XTX::Compute.run_chain(chain, 1, Citri::Engine::Qwen4::RX7900XTX::Compute::Mode::DECODE))
       values = arena[graph.output*4,size].unpack('e*')
       if batch == 1
         expected[pos] = values

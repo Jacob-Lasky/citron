@@ -12,13 +12,47 @@ class Citri::Engine::Qwen4::RX7900XTX
       end
     end
 
-    # Host checkpoints use compact staging. Absolute-position target KV stays on the GPU.
-    SAVE_STATE = 22
-    LOAD_STATE = 23
+    # Schedule modes: a kind (Kind, from compute.h) in the top 8 bits and a
+    # subtype in the low 24.
+    module Mode
+      def self.of(kind, subtype = 0) = kind << 24 | subtype
+
+      # 2^n rows; one row is the decode schedule.
+      def self.prefill(rows) = of(Kind::PREFILL, exponent(rows))
+      def self.inject(rows) = of(Kind::INJECT, exponent(rows))
+
+      def self.verify(rows)
+        return DECODE if rows == 1
+        raise ArgumentError, "verification takes 2 to 8 rows, not #{rows}" unless rows.between?(2, 8)
+        of(Kind::VERIFY, rows)
+      end
+
+      def self.commit(rows)
+        raise ArgumentError, "commits take 1 to 8 rows, not #{rows}" unless rows.between?(1, 8)
+        of(Kind::COMMIT, rows)
+      end
+
+      def self.exponent(rows)
+        n = rows.bit_length - 1
+        unless rows.positive? && rows == 1 << n && n < SUBTYPES
+          raise ArgumentError, "expected a power of two up to #{1 << (SUBTYPES-1)} rows, not #{rows}"
+        end
+        n
+      end
+
+      DECODE = of(Kind::PREFILL)
+      SAVE = of(Kind::SAVE)
+      RESTORE = of(Kind::RESTORE)
+      FEATURES = of(Kind::FEATURES)
+      # Host checkpoints use compact staging. Absolute-position target KV stays on the GPU.
+      STATE_OUT = of(Kind::STATE_OUT)
+      STATE_IN = of(Kind::STATE_IN)
+      NONE = of(Kind::NONE)
+    end
 
     def self.record_state_transfers(ctx, ranges)
-      [[SAVE_STATE,:output],[LOAD_STATE,:input]].each do |mode,method|
-        check(begin_extra(ctx, mode-2))
+      [[Mode::STATE_OUT,:output],[Mode::STATE_IN,:input]].each do |mode,method|
+        check(begin_extra(ctx, mode))
         ranges.each { |offset,words| public_send(method,ctx,offset*4,words*4) }
         check(finish(ctx))
       end
