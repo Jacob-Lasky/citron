@@ -19,7 +19,7 @@ This repository is the `Qwen4/RX7900XTX` engine of Citri. The `citri` command, i
 
 ## Install Using Gem
 
-Installing the gem builds the engine. It needs Ruby 3.2 or later with its development headers, Git and Git LFS, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools and `unzip`.
+Installing the gem builds the engine. It needs Ruby 3.2 or later with its development headers, Git and Git LFS, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc` from shaderc 2025.2 or later, SPIR-V Tools and `unzip`.
 
 ```sh
 gem install citri-qwen4-rx7900xtx
