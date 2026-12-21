@@ -15,46 +15,50 @@ At commit `595609a`, Citri achieved the following throughput (tokens/s) with 65,
 
 [Benchmark details, near-full-window results, comparisons with llama.cpp and Strata, and reproduction commands](benchmark.md)
 
-## Build
+This repository is the `Qwen4/RX7900XTX` engine of Citri. The `citri` command, its OpenAI-compatible server and the chat UI come from the [citri core repository](https://github.com/kazuho/citri).
 
-Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools, Git LFS, and `unzip`. The core requires the Ruby `rack`, `rackup` and `webrick` gems. To run `rake test` with Minitest 6, first run `gem install minitest minitest-mock rack rackup webrick`. Minitest 5 includes `minitest/mock`.
+## Install Using Gem
 
-This repository is the `Qwen4/RX7900XTX` engine. The `citri` command, its OpenAI-compatible server and the chat UI come from the [citri core repository](https://github.com/kazuho/citri). Clone it next to this checkout, so that the engine finds the core in `../citri` until the `citri` gem is installed.
-
-To install the engine as a gem instead, run `rake gem` here and `gem install citri-qwen4-rx7900xtx-0.1.0.gem`, with the `citri` gem from the core repository installed. Installing fetches the llama.cpp and LangFix commits this release pins, with Git and Git LFS, and builds the engine with the tools above. `citri -e Qwen4/RX7900XTX` then needs no `-I`.
-
-From this checkout, build the engine with the following commands. Run `rake chat_ui` in the core checkout to prepare the chat UI.
+Installing the gem builds the engine. It needs Ruby 3.2 or later with its development headers, Git and Git LFS, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools and `unzip`.
 
 ```sh
+gem install citri-qwen4-rx7900xtx
+citri --engine Qwen4/RX7900XTX --listen
+```
+
+The gem brings in the `citri` gem and fetches the llama.cpp and LangFix commits it pins. `citri` then serves the OpenAI-compatible endpoint at `http://127.0.0.1:8080/v1` and the chat UI at `http://127.0.0.1:8080/`.
+
+- The first start downloads the following into the Hugging Face cache, as llama.cpp does. Later starts reuse them, and offline starts use the cache.
+
+  | Download | From |
+  | --- | --- |
+  | GSQ-RCO IQ3_XXS model (15.5 GB) and its shared Q8_0 n-gram table (21.8 GB) | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
+  | DFlash2 drafter (BF16, 0.8 GB), gufo-org's conversion of [RadixArk's](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | [gufo-org](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF) |
+  | Vision projector (BF16, 0.9 GB) | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
+
+- `-m ista:iq3xxs` names this default and `-m ista:q4ks` selects the Q4_K_S model (20.9 GB). The engine links the n-gram table next to the first shard under the second shard's name, which the loaders look for. `-m FILE` runs a local GGUF instead: pass its first shard, and the engine finds the second in the same directory. [Unsloth's UD-IQ4_XS and UD-Q4_K_M files](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) are also supported.
+- DFlash2 speculative decoding and image input are on by default. `--disable-draft` and `--disable-vision` turn them off; `--draft FILE` and `--mmproj FILE` use local files.
+- `--listen 9000` or `--listen HOST:PORT` choose another address; a port alone binds to loopback. The API accepts requests without authentication. Without `--listen`, the prompt on stdin is sent as one user message; the answer goes to stdout and the reasoning to stderr.
+- Get the model ID from `GET /v1/models` and send messages to `POST /v1/chat/completions`.
+- Reasoning defaults to `high`; `--reasoning off|low|high|xhigh` changes it. Sampling follows the [defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off.
+- `citri --engine Qwen4/RX7900XTX --help` lists the engine's options.
+
+## Building Manually
+
+Build from a checkout with the tools above and Rake, using the `citri` gem for the command and the chat UI:
+
+```sh
+gem install citri
+git clone https://github.com/kazuho/citri-qwen4-rx7900xtx.git
+cd citri-qwen4-rx7900xtx
 git submodule update --init
 rake
+citri -I lib --engine Qwen4/RX7900XTX --listen
 ```
 
-The commands below run the launcher from the core checkout. `-I lib` adds this engine to its load path, and `-e Qwen4/RX7900XTX` selects it.
+`-I lib` adds this checkout to the launcher's load path. `rake test` runs the tests; with Minitest 6, first run `gem install minitest minitest-mock`. `bin/citri-engine` runs one generation in this engine directly and reports its timings, for benchmarks and profiling; it accepts the same model and sampling options, and `--raw-prompt` completes stdin verbatim. `rake gem` builds the gem from the checkout.
 
-## Using Citri
-
-Start the OpenAI-compatible endpoint at `http://127.0.0.1:8080/v1`:
-
-```sh
-../citri/bin/citri -I lib -e Qwen4/RX7900XTX --listen
-```
-
-The first start downloads the models into the Hugging Face cache, as llama.cpp does. Later starts reuse them, and offline starts use the cache:
-
-| Download | From |
-| --- | --- |
-| GSQ-RCO IQ3_XXS model (15.5 GB) and its shared Q8_0 n-gram table (21.8 GB) | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
-| DFlash2 drafter (BF16, 0.8 GB), gufo-org's conversion of [RadixArk's](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | [gufo-org](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF) |
-| Vision projector (BF16, 0.9 GB) | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
-
-`-m ista:iq3xxs` names this default and `-m ista:q4ks` selects the Q4_K_S model (20.9 GB). The engine links the n-gram table next to the first shard under the second shard's name, which the loaders look for. To use a local GGUF, pass its first shard with `-m FILE`; Citri finds the second shard in the same directory. Citri also supports [Unsloth's UD-IQ4_XS or UD-Q4_K_M files](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).
-
-Use that base URL in your client. Get the model ID from `GET /v1/models` and send messages to `POST /v1/chat/completions`. For browser access, open the [bundled chat UI](http://127.0.0.1:8080/).
-
-To listen on another port, use `--listen 9000`. A port alone binds to loopback. Use `--listen HOST:PORT` to choose an address. The API accepts requests without authentication.
-
-Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `../citri/bin/citri -I lib -e Qwen4/RX7900XTX --help` for all options.
+## Features
 
 ### DFlash2 Drafter
 
@@ -80,10 +84,8 @@ Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforth
 Without `--listen`, Citri reads a prompt from stdin, sends it as one user message, and writes the answer to stdout and any reasoning to stderr.
 
 ```sh
-echo 'What is the purpose of HTTP caching?' | ../citri/bin/citri -I lib -e Qwen4/RX7900XTX --model /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+echo 'What is the purpose of HTTP caching?' | citri -e Qwen4/RX7900XTX
 ```
-
-For benchmarks and profiling, `bin/citri-engine` runs one generation in this engine directly and reports its timings. It accepts the same model and sampling options, and `--raw-prompt` completes stdin verbatim.
 
 ## Frequently Asked Questions
 
