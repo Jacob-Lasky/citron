@@ -51,7 +51,7 @@ class Citri::Engine::Qwen4::RX7900XTX
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
       return if available.zero?
       limit = [limit || capacity, available].min
-      batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
+      batch = prefill_batch || Qwen4.prefill_batch(looped: looped)
       looped = Weights.loop_adapter(looped) if looped
       if draft
         speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)
@@ -86,7 +86,7 @@ class Citri::Engine::Qwen4::RX7900XTX
     def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:)
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       embedding = Qwen4Embedding.new(model)
-      graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
+      graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,prompt_cache_layer:layers-1)
       greedy = sampling.greedy_throughout?
       top_k = sampling.top_k
       rng = Random.new(seed)
@@ -103,7 +103,8 @@ class Citri::Engine::Qwen4::RX7900XTX
         pos = generated = 0
         full_times = Hash.new(0.0) if ENV['CITRI_PROFILE_PROMPT'] == 'full'
         rope = RotaryPositions.new
-        widths = [[batch,1]] + graphs.first.tail_modes
+        prompt_mode = Compute::Mode.prefill(batch)
+        widths = [[batch,prompt_mode]] + graphs.first.tail_modes
         prompt_start = clock
         prefill_seconds = prompt_eval_seconds = nil
         widths.each do |width, mode|
@@ -115,10 +116,10 @@ class Citri::Engine::Qwen4::RX7900XTX
             end
             Qwen4Embedding.write_rope(active[0...-1],rope.append(ids.slice(pos,width)))
             Compute.check(Compute.run_chain(chain,active.size-1,mode))
-            collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
+            collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == prompt_mode
             pos += width
           end
-          if mode == 1 && ENV['CITRI_PROFILE_PROMPT'] && pos > 0
+          if mode == prompt_mode && ENV['CITRI_PROFILE_PROMPT'] && pos > 0
             report_gpu_times(collect_gpu_times(active[0...-1], :prompt_times), 'last batch')
             report_gpu_times(full_times, "first #{pos} prompt tokens") if full_times
           end
@@ -141,7 +142,7 @@ class Citri::Engine::Qwen4::RX7900XTX
           if history && pos >= ids.size
             history = graphs.last.write_penalty_history(active.last.last, history, [id])
           end
-          Compute.check(Compute.run_chain(chain, pos < ids.size ? active.size-1 : active.size, 0))
+          Compute.check(Compute.run_chain(chain, pos < ids.size ? active.size-1 : active.size, Compute::Mode::DECODE))
           prompt_eval_seconds = clock-prompt_start if pos == ids.size
           if pos < ids.size
             id = ids[pos]
@@ -197,7 +198,7 @@ class Citri::Engine::Qwen4::RX7900XTX
       graph = DraftGraph.new(draft,width,target:model)
       taps = graph.taps
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
-      Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,langfix:langfix,candidates:candidates,sampling:sampling,taps:taps,looped:looped,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|
+      Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,langfix:langfix,candidates:candidates,sampling:sampling,taps:taps,looped:looped,batch:batch,device_features:true) do |v|
         graph.run(buffers:v.draft_buffers) do |handle|
           warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
           start = clock

@@ -80,8 +80,7 @@ end
 
 root = File.expand_path('..', __dir__)
 llama_bin = File.join(File.expand_path(ENV.fetch('LLAMA_BUILD', File.join(root, 'build/llama-vulkan'))), 'bin')
-options = { model: File.expand_path('~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'),
-            prompt: 'rfc-code', trial: 0 }
+options = { prompt: 'rfc-code', trial: 0 }
 parser = OptionParser.new do |o|
   o.banner = 'Usage: bin/citri-bench ordinary|llama|dflash|llama-dflash|strata-target|strata-dflash|verify|routes [options], or bin/citri-bench memory [--cu-split | --wave32 --defer-neighbors]'
   o.separator '       bin/citri-bench --dflash2 off|cutoff|adaptive [options]'
@@ -94,7 +93,7 @@ parser = OptionParser.new do |o|
   o.on('--temperature N', Float, 'Sampling temperature') { |v| options[:temperature] = v }
   o.on('--top-p P', Float, 'Nucleus probability (default 0.95)') { |v| options[:top_p] = v }
   o.on('--top-k K', Integer, 'Candidate count (default 20)') { |v| options[:top_k] = v }
-  o.on('--model FILE', 'Target GGUF first shard') { |v| options[:model] = File.expand_path(v) }
+  o.on('--model FILE', 'Target GGUF first shard (default: the ista:iq3xxs preset from the Hugging Face cache)') { |v| options[:model] = File.expand_path(v) }
   o.on('--strata-bin FILE', 'Strata executable for the native GPU controls') { |v| options[:strata_bin] = File.expand_path(v) }
   o.on('--draft FILE', 'DFlash2 GGUF (Citri uses a raw or prepared Q8_0 drafter)') { |v| options[:draft] = File.expand_path(v) }
   o.on('--prompt NAME_OR_FILE', 'rfc-code (default), rfc-prose, english, python or a prompt file') { |v| options[:prompt] = v }
@@ -118,6 +117,14 @@ begin
 rescue OptionParser::ParseError => e
   abort "#{e.message}\n#{parser}"
 end
+# The default preset's target, and for Citri's DFlash2 its drafter, from the
+# Hugging Face cache.
+preset = lambda do
+  require_relative '../lib/citri/engine/qwen4/rx7900xtx/models'
+  models = Citri::Engine::Qwen4::RX7900XTX::Models
+  @preset ||= models.resolve(models::DEFAULT, nil, false, nil)
+end
+options[:model] ||= preset.call[0]
 mode = ARGV.shift
 if (policy = options[:dflash2])
   generator = policy == 'off' ? 'ordinary' : 'dflash'
@@ -189,8 +196,8 @@ default_limit = { 'english' => 256, 'python' => 256, 'rfc-prose' => 2048 }.fetch
 limit = options.fetch(:limit,default_limit)
 if %w[dflash llama-dflash].include?(mode)
   raw = File.join(root,'build/iterate/draft-q8.gguf')
-  default_draft = mode=='dflash' && File.file?(raw) ? raw : File.join(root,'build/iterate/draft-q8-head.gguf')
-  draft = options.fetch(:draft,default_draft)
+  default_draft = mode=='dflash' ? (File.file?(raw) ? raw : preset.call[1]) : File.join(root,'build/iterate/draft-q8-head.gguf')
+  draft = options[:draft] || default_draft
 end
 args = case mode
        when 'ordinary', 'dflash'

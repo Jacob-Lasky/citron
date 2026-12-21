@@ -33,10 +33,13 @@ vk.open(bytes+groups*16,shader) do |ctx,arena|
   end
   vk.check(vk.upload(ctx))
   code = File.binread(shader)
+  # Pattern i records schedule mode i, numbered across kinds since the
+  # patterns are not schedules of the model; pattern 0 is the first schedule.
   modes = patterns.map.with_index do |(_,pattern,shift),i|
+    mode = vk::Mode.of(i / vk::SUBTYPES, i % vk::SUBTYPES)
     add = wave32 ? :add_wave32_variant : :add_variant
     vk.check(vk.public_send(add,ctx,code,code.bytesize,2,[pattern,shift].pack('L2')))
-    vk.check(vk.begin_extra(ctx,i-1)) unless i.zero?
+    vk.check(vk.begin_extra(ctx,mode)) unless i.zero?
     # Match dispatch counts between the local and whole-allocation passes.
     passes = deferred && pattern!=0 ? 1<<shift : 1
     per_pass = groups/passes
@@ -46,7 +49,7 @@ vk.open(bytes+groups*16,shader) do |ctx,arena|
     end
     vk.output(ctx,bytes,groups*16)
     vk.check(vk.finish(ctx))
-    i.zero? ? 0 : i+1
+    mode
   end
   chain = [ctx]
   samples = Array.new(modes.size) { [] }

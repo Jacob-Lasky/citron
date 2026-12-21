@@ -128,8 +128,8 @@ static unsigned chain_count(VALUE array, VALUE count) {
 typedef struct {
     Compute *c, **items;
     unsigned count;
-    int kind, head, restore, checkpoint, status;
-    uint32_t mode;
+    int kind, head, checkpoint, status;
+    uint32_t mode, restore;
     Compute *owner;
 } Submission;
 
@@ -142,7 +142,7 @@ static void *submit_body(void *data) {
     case SUBMIT_FINISH: s->status = citri_finish(s->c); break;
     case SUBMIT_DRAFT: s->status = citri_run_draft(s->c, s->mode); break;
     case SUBMIT_UPLOAD: s->status = citri_upload_region(s->c, s->owner, s->mode); break;
-    case SUBMIT_CHAIN: s->status = citri_run_chain(s->items, s->count, (int)s->mode); break;
+    case SUBMIT_CHAIN: s->status = citri_run_chain(s->items, s->count, s->mode); break;
     case SUBMIT_TARGET:
         s->status = citri_run_target(s->items, s->count, s->head, s->mode, s->restore, s->checkpoint);
         break;
@@ -160,7 +160,7 @@ static VALUE run_chain(VALUE self, VALUE array, VALUE count, VALUE mode) {
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
     chain(array, items, n);
-    Submission s = {.kind = SUBMIT_CHAIN, .items = items, .count = n, .mode = (uint32_t)NUM2INT(mode)};
+    Submission s = {.kind = SUBMIT_CHAIN, .items = items, .count = n, .mode = NUM2UINT(mode)};
     VALUE status = submit(&s);
     RB_ALLOCV_END(storage);
     return status;
@@ -172,7 +172,7 @@ static VALUE run_target(VALUE self, VALUE array, VALUE count, VALUE head, VALUE 
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
     chain(array, items, n);
     Submission s = {.kind = SUBMIT_TARGET, .items = items, .count = n, .head = NUM2INT(head),
-                    .mode = NUM2UINT(mode), .restore = NUM2INT(restore), .checkpoint = NUM2INT(checkpoint)};
+                    .mode = NUM2UINT(mode), .restore = NUM2UINT(restore), .checkpoint = NUM2INT(checkpoint)};
     VALUE status = submit(&s);
     RB_ALLOCV_END(storage);
     return status;
@@ -211,8 +211,8 @@ static VALUE r_run(VALUE self, VALUE ctx) {
     return submit(&s);
 }
 
-static VALUE r_begin_prompt(VALUE self, VALUE ctx) {
-    return INT2NUM(citri_begin_prompt(gpu(ctx)));
+static VALUE r_begin_prompt(VALUE self, VALUE ctx, VALUE mode) {
+    return INT2NUM(citri_begin_prompt(gpu(ctx), NUM2UINT(mode)));
 }
 
 static VALUE r_begin_extra(VALUE self, VALUE ctx, VALUE mode) {
@@ -370,6 +370,15 @@ void citri_init_compute(VALUE citri) {
     context_class = rb_define_class_under(mod, "Context", rb_cObject);
     rb_undef_alloc_func(context_class);
     mapping_id = rb_intern("@mapped_buffer");
+    // Schedule modes (compute.h): kinds, the subtype limit and "none".
+    VALUE kinds = rb_define_module_under(mod, "Kind");
+    static const struct { const char *name; int kind; } kind_names[] = {
+        {"PREFILL", CITRI_PREFILL}, {"VERIFY", CITRI_VERIFY}, {"COMMIT", CITRI_COMMIT}, {"SAVE", CITRI_SAVE},
+        {"RESTORE", CITRI_RESTORE}, {"FEATURES", CITRI_FEATURES}, {"STATE_OUT", CITRI_STATE_OUT},
+        {"STATE_IN", CITRI_STATE_IN}, {"INJECT", CITRI_INJECT}, {"NONE", CITRI_NONE}};
+    for (size_t i = 0; i < sizeof(kind_names)/sizeof(kind_names[0]); ++i)
+        rb_define_const(kinds, kind_names[i].name, INT2NUM(kind_names[i].kind));
+    rb_define_const(mod, "SUBTYPES", INT2NUM(CITRI_SUBTYPES));
     rb_define_singleton_method(mod, "create", create, -1);
     rb_define_singleton_method(mod, "free", close_context, 1);
     rb_define_singleton_method(mod, "mapped", mapped, 1);
@@ -384,7 +393,7 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "upload", r_upload, 1);
     rb_define_singleton_method(mod, "finish", r_finish, 1);
     rb_define_singleton_method(mod, "run", r_run, 1);
-    rb_define_singleton_method(mod, "begin_prompt", r_begin_prompt, 1);
+    rb_define_singleton_method(mod, "begin_prompt", r_begin_prompt, 2);
     rb_define_singleton_method(mod, "begin_extra", r_begin_extra, 2);
     rb_define_singleton_method(mod, "run_draft", r_run_draft, 2);
     rb_define_singleton_method(mod, "input", r_input, 3);

@@ -79,24 +79,14 @@ class Citri::Engine::Qwen4::RX7900XTX
     attr_writer :reference
     attr_reader :scratch_bytes, :tail_modes
 
-    # Record a full-size matrix schedule for the aligned part of a known
-    # remainder. The final short schedule consumes real tokens only.
-    def self.tail_modes(batch, tokens=nil, cached:false)
-      bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
-      short = tokens ? tokens%batch%32 : 0
-      modes = [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
-      return modes unless batch == 4096 && tokens
-      # A cached graph outlives its first prompt. Keep the largest aligned
-      # remainder and progressively smaller tiles to avoid repeated 32-row runs.
-      modes.concat([[batch-128,25],[1024,26],[256,27]])
-      # Keep every aligned remainder on matrix kernels, without changing the
-      # short schedules or recording extra commands for one-shot generation.
-      modes.concat([[2048,28],[512,29],[128,30]]) if cached
-      modes.uniq(&:first).sort_by { |width,_| -width }
+    # Tail schedules: the powers of two below the batch, so that any remainder
+    # takes each at most once, whatever the prompt; one row is decode.
+    def self.tail_modes(batch)
+      (1..Compute::SUBTYPES-1).map { |n| 1 << n }.select { |width| width < batch }.reverse.map { |width| [width,Compute::Mode.prefill(width)] }
     end
 
-    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,cached:false,adapter:nil,pass:0,**options)
-      @tail_modes = self.class.tail_modes(batch,prompt_tokens,cached:cached)
+    def initialize(model,layers,capacity,batch:,adapter:nil,pass:0,**options)
+      @tail_modes = self.class.tail_modes(batch)
       @shared_scratch = batch >= 1024 && !layers.empty?
       @retain_output = adapter && (layers.last == 11 || (layers.last == 27 && pass < 2))
       if pass.positive?
@@ -169,7 +159,7 @@ class Citri::Engine::Qwen4::RX7900XTX
 
     def record_extra_schedules(ctx,previous,readback)
       @tails&.each do |mode,(width,_,_,dispatches)|
-        Compute.check(Compute.begin_extra(ctx,mode-2))
+        Compute.check(Compute.begin_extra(ctx,mode))
         record_prompt_rows(ctx,previous,width,dispatches)
         record_aux_outputs(ctx,width)
         Compute.output(ctx,@output*4,width*@output_size*4) if readback

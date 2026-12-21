@@ -4,12 +4,12 @@ require_relative 'qwen4_prompt_graph'
 class Citri::Engine::Qwen4::RX7900XTX
   # All widths share a single set of weights, KV caches and recurrent state.
   class Qwen4VerifierGraph < Qwen4PromptGraph
-    WIDTH_MODES = {1=>0, 2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4}.freeze
-    SAVE = 5
-    RESTORE = 6
+    WIDTH_MODES = (1..8).to_h { |width| [width,Compute::Mode.verify(width)] }.freeze
+    SAVE = Compute::Mode::SAVE
+    RESTORE = Compute::Mode::RESTORE
     # Commit of 1 to 8 accepted verification rows.
-    COMMIT_MODES = {1=>7, 2=>8, 3=>9, 4=>10, 5=>11, 6=>12, 7=>13, 8=>24}.freeze
-    PROMPT_FEATURES = 15
+    COMMIT_MODES = (1..8).to_h { |rows| [rows,Compute::Mode.commit(rows)] }.freeze
+    PROMPT_FEATURES = Compute::Mode::FEATURES
     TAIL_WIDTH = 32
     STATE_OPERANDS = {1=>3,28=>5,29=>2}.freeze
     attr_reader :raw_logits, :vocab_size, :tap
@@ -191,19 +191,19 @@ class Citri::Engine::Qwen4::RX7900XTX
             names.any? { |n| name == n || (n.end_with?('*') && name.start_with?(n.chomp('*'))) } ? [d,d] : [d]
           end
         end
-        Compute.check(Compute.begin_extra(ctx, mode-2))
+        Compute.check(Compute.begin_extra(ctx, mode))
         record_prompt_rows(ctx,previous,width,dispatches)
         record_aux_outputs(ctx,width)
         Compute.output(ctx,@output*4,width*@output_size*4) if readback
         Compute.check(Compute.finish(ctx))
       end
       if @batch > TAIL_WIDTH && !@device_features
-        Compute.check(Compute.begin_extra(ctx,PROMPT_FEATURES-2))
+        Compute.check(Compute.begin_extra(ctx,PROMPT_FEATURES))
         Compute.output(ctx,@tap*4,@batch*@emb*4) if @tap
         Compute.check(Compute.finish(ctx))
       end
       [[SAVE,nil],[RESTORE,nil],*COMMIT_MODES.map(&:reverse)].each do |mode,rows|
-        Compute.check(Compute.begin_extra(ctx,mode-2))
+        Compute.check(Compute.begin_extra(ctx,mode))
         regions = @copies.filter_map do |live,saved,words|
           if mode == SAVE
             [live,saved,words]
@@ -232,11 +232,11 @@ class Citri::Engine::Qwen4::RX7900XTX
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRI_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, &work)
+    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, split_ffn: ENV.key?('CITRI_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, cached: !!lifetime, prompt_cache_layer: layers-1}
+      options = {split_ffn: split_ffn, prompt_cache_layer: layers-1}
       if ordinary
         groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
         groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
@@ -296,7 +296,7 @@ class Citri::Engine::Qwen4::RX7900XTX
         Compute.check(Compute.run_chain(@chain,@active.size-1,@deferred_restore))
         @deferred_restore = nil
       end
-      Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::SAVE_STATE))
+      Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::Mode::STATE_OUT))
       states = @active[0...-1].flat_map { |g,_,arena| Compute.read_state(arena,g.zero) }
       [states,@embedding.checkpoint]
     end
@@ -308,7 +308,7 @@ class Citri::Engine::Qwen4::RX7900XTX
       @active[0...-1].each do |g,_,arena|
         Compute.write_state(arena,g.zero,reader && Array.new(g.zero.size) { reader.next })
       end
-      Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::LOAD_STATE))
+      Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::Mode::STATE_IN))
       @tokens.slice!(position..)
       @position = position
       # Restoring a parked session replaces the history, which may be longer.
@@ -324,7 +324,7 @@ class Citri::Engine::Qwen4::RX7900XTX
       raise 'pending verification' if @pending
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
       offset = 0
-      widths = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
+      widths = [[@batch,Compute::Mode.prefill(@batch)]] + @active.first.first.tail_modes + [[1,Compute::Mode::DECODE]]
       widths.each do |width,mode|
         while offset+width <= ids.size
           forward(ids.slice(offset,width),mode,false)
@@ -403,7 +403,7 @@ class Citri::Engine::Qwen4::RX7900XTX
 
     def step(id)
       raise 'pending verification' if @pending
-      forward([id],0,true).first
+      forward([id],Compute::Mode::DECODE,true).first
     end
 
     # Read the complete vocabulary after a scalar step for parity checks.
@@ -416,7 +416,7 @@ class Citri::Engine::Qwen4::RX7900XTX
     private
 
     def run(mode,head,checkpoint:false)
-      Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0))
+      Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || Compute::Mode::NONE,checkpoint ? 1 : 0))
       @deferred_restore = nil
     end
 
@@ -448,7 +448,7 @@ class Citri::Engine::Qwen4::RX7900XTX
         graph.write_langfix_phase(arena,phase,plain)
       end
       run(mode,head,checkpoint:checkpoint)
-      @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH
+      @pending_prompt_features = mode == Compute::Mode.prefill(@batch) && @batch > Qwen4VerifierGraph::TAIL_WIDTH
       @tokens&.concat(ids) unless @pending
       @position += ids.size
       return unless head

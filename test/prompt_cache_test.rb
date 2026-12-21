@@ -38,18 +38,16 @@ class PromptCacheTest < Minitest::Test
     @sampling = Citri::Engine::Qwen4::RX7900XTX::Sampling.new
   end
 
-  def test_wide_prefill_uses_expert_geometry_not_display_name
-    meta = {'general.file_type'=>23, 'general.name'=>'Bf16', 'qwen4exp.embedding_length'=>2048,
-            'qwen4exp.expert_feed_forward_length'=>512, 'qwen4exp.expert_count'=>256, 'qwen4exp.expert_used_count'=>8}
-    tensor = Struct.new(:type)
-    model = Struct.new(:metadata,:tensors).new(meta, {'blk.0.ffn_gate_exps.weight'=>tensor.new('IQ2_XXS'),
-                                                     'blk.0.ffn_down_exps.weight'=>tensor.new('IQ3_S')})
-    assert_equal 768, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(32767,model:model)
-    assert_equal 4096, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(32768,model:model)
-    assert_equal 4096, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(262144,model:model,verifier:true)
-    assert_equal 128, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(65536,model:model,looped:true)
-    meta['qwen4exp.expert_count'] = 128
-    assert_equal 512, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(65536,model:model,verifier:true)
+  def test_prefill_batch_is_the_same_for_every_model
+    assert_equal 4096, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch
+    assert_equal 128, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(looped: true)
+  end
+
+  def test_batches_are_powers_of_two
+    [0,3,768,8192].each do |batch|
+      error = assert_raises(ArgumentError) { Citri::Engine::Qwen4::RX7900XTX::Qwen4.new(nil,[],1,batch:batch) }
+      assert_match(/power of two/, error.message)
+    end
   end
 
   def test_vulkan_kv_chunks
@@ -104,22 +102,21 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
-  def test_cached_wide_tails_cover_aligned_remainders_without_changing_short_schedules
+  def test_tails_split_any_remainder
     graph = Citri::Engine::Qwen4::RX7900XTX::Qwen4PromptGraph
-    [16,511,1024,4095].each do |first|
-      modes = graph.tail_modes(4096,first,cached:true)
+    [4096,2048].each do |batch|
+      modes = graph.tail_modes(batch)
       widths, slots = modes.transpose
       assert_equal widths.uniq.sort.reverse, widths
       assert_equal slots.uniq, slots
-      short = graph.tail_modes(4096,first).select { |w,_| w < 128 }
-      assert_equal short, modes.select { |w,_| w < 128 }
-      (0...4096).step(128) do |n|
-        assert_equal 0, widths.take_while { |w| w >= 128 }.reduce(n) { |left,w| left % w }
+      mode = Citri::Engine::Qwen4::RX7900XTX::Compute::Mode
+      assert_equal widths.map { |w| mode.prefill(w) }, slots
+      # Largest first, each at most once, leaves at most one token for the
+      # one-row schedule.
+      (0...batch).each do |n|
+        assert_operator widths.reduce(n) { |left,w| left >= w ? left-w : left }, :<=, 1
       end
-      assert_empty [2048,1024,512,256,128] - widths
     end
-    refute_includes graph.tail_modes(4096,511).map(&:first), 2048
-    assert_equal graph.tail_modes(512,511), graph.tail_modes(512,511,cached:true)
   end
 
   # Checkpoints thin out with distance from the tail. The kept set stays valid
@@ -159,19 +156,6 @@ class PromptCacheTest < Minitest::Test
   def warm(cache, ids, key=nil, reuse:true)
     cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key)
     cache.cached_tokens
-  end
-
-  def test_wide_cached_graph_keeps_large_tails_after_a_short_first_request
-    [31,511,1025,3969].each do |tokens|
-      modes = Citri::Engine::Qwen4::RX7900XTX::Qwen4PromptGraph.tail_modes(4096,tokens)
-      widths, slots = modes.transpose
-      assert_equal widths.uniq.sort.reverse, widths
-      assert_includes widths, 3968
-      assert_includes widths, 1024
-      assert_includes widths, 256
-      assert_equal slots.uniq, slots
-      assert_empty slots & [Citri::Engine::Qwen4::RX7900XTX::Compute::SAVE_STATE,Citri::Engine::Qwen4::RX7900XTX::Compute::LOAD_STATE]
-    end
   end
 
   def test_four_sessions_restore_exact_rows_and_evict_the_least_recently_used

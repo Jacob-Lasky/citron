@@ -16,6 +16,10 @@ class Citri::Engine::Qwen4::RX7900XTX
       @model, @vocab, @draft, @gpu_index = model, vocab, draft, gpu_index
     end
 
+    # Allocates the device state of requests with these sampling settings,
+    # so that a context the card cannot hold fails before the first request.
+    def allocate(sampling) = bind(prepare_sampling(sampling, []), 0)
+
     private
 
     def prepare_sampling(sampling, ids) = sampling.for_generation(@vocab, ids)
@@ -26,9 +30,9 @@ class Citri::Engine::Qwen4::RX7900XTX
       @lifetime = nil
     end
 
-    def bind(sampling,prompt_tokens)
+    def bind(sampling,_prompt_tokens)
       # Record the long-prompt schedules once; the same graphs accept short tails.
-      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
+      batch = Qwen4.prefill_batch(looped: @looped)
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
       return if key == @configuration
@@ -38,7 +42,7 @@ class Citri::Engine::Qwen4::RX7900XTX
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
-                         lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
+                         lifetime:@lifetime) do |target|
         @target = target
         target.images = @images if @images
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }

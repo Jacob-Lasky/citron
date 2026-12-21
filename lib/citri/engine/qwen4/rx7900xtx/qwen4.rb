@@ -18,29 +18,19 @@ class Citri::Engine::Qwen4::RX7900XTX
     BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     attr_reader :ple_input, :rope_input
 
-    def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
-      return 32 if tokens < 4096
-      # Leave room for the two extra passes' KV and recurrent state at 256K.
-      return 128 if looped
-      if tokens >= 32_768 && model &&
-         model.metadata['general.file_type'] == 23 &&
-         model.metadata.values_at('qwen4exp.embedding_length','qwen4exp.expert_feed_forward_length',
-                                  'qwen4exp.expert_count','qwen4exp.expert_used_count') == [2048,512,256,8] &&
-         model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ2_XXS' &&
-         model.tensors['blk.0.ffn_down_exps.weight']&.type == 'IQ3_S'
-        return 4096
-      end
-      if model && capacity && capacity <= 65_536 && tokens >= 32_768 &&
-         model.metadata['general.file_type'] == 15 && model.metadata['general.name'] == 'Qwen4-35B-A3B' &&
-         model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ4_XS' &&
-         model.tensors['blk.0.ffn_down_exps.weight']&.type == 'Q5_K'
-        return 4096
-      end
-      verifier ? 512 : 768
-    end
+    # Prompt batch rows, the same for every model and decoder. The three-pass
+    # adapter's two extra passes keep their own K/V and recurrent state; it
+    # keeps 128 rows, which leave the most memory free at a 256K context.
+    PREFILL_BATCH = 4096
+    LOOPED_PREFILL_BATCH = 128
+    def self.prefill_batch(looped: nil) = looped ? LOOPED_PREFILL_BATCH : PREFILL_BATCH
 
     def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRI_SPLIT_FFN'), **kwargs)
-      raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)
+      # Each batch is a prefill mode: 2^n rows, n from 0 to Compute::SUBTYPES-1.
+      largest = 1 << (Compute::SUBTYPES-1)
+      unless batch.is_a?(Integer) && batch.between?(1,largest) && (batch & (batch-1)).zero?
+        raise ArgumentError, "batch must be a power of two from 1 to #{largest}, not #{batch}"
+      end
       @prompt_cache_layer = prompt_cache_layer
       @unused_prompt_queries = []
       @pool_score_grids = {}
@@ -595,9 +585,11 @@ class Citri::Engine::Qwen4::RX7900XTX
       arena[@reasoning_input*4, @batch*4] = "\0" * (@batch*4)
     end
 
-    # These prompt widths underfill the 64 x 64 FP16 mixer-down tiles.
+    # The packed Q8 mixer-down is faster than the 64 x 64 FP16 tiles up to
+    # 2048 rows (by 19% at 128, 3.6% at 1024, 0.9% at 2048) and ties at 4096,
+    # so the prompt batch keeps the tiles and every tail uses it.
     def packed_mixer_width?(width)
-      width.between?(128, 768) && (width % 128).zero?
+      width.between?(128, 2048) && (width % 128).zero?
     end
 
     def schedule_projection(kernel, groups, args)

@@ -5,14 +5,14 @@
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 29  /* modes 2..30, including wide prompt tails */
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
  * and records its dispatch sequence once, then updates inputs and replays it. */
 struct Compute {
-    int owns_device, profile_mode, recording_mode, wave32;
+    int owns_device, wave32;
+    CitriMode profile_mode, recording_mode;
     VkInstance instance;
     VkDevice device;
     VkQueue queue;
@@ -37,7 +37,8 @@ struct Compute {
     VkDescriptorPool descriptors;
     VkDescriptorSet set;
     VkCommandPool commands;
-    VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[EXTRA_COMMANDS];
+    /* cmd is the schedule being recorded; decode is the first one. */
+    VkCommandBuffer cmd, schedules[CITRI_KINDS][CITRI_SUBTYPES];
     VkQueryPool timers;
     float timestamp_ns;
     uint32_t timed_dispatches;
@@ -122,6 +123,17 @@ int citri_add_kernel(Compute *c, const uint32_t *code, size_t length) {
 }
 
 #define CHECK(call) do { rc = (call); if (rc != VK_SUCCESS) goto fail; } while (0)
+// RADV places device-local allocations past the VRAM budget in system
+// memory, where the kernels run several times slower; refuse them instead.
+static VkResult check_budget(Compute *c, uint32_t type, VkDeviceSize size) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mem = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget};
+    vkGetPhysicalDeviceMemoryProperties2(c->gpu, &mem);
+    uint32_t heap = mem.memoryProperties.memoryTypes[type].heapIndex;
+    VkDeviceSize limit = budget.heapBudget[heap] ? budget.heapBudget[heap] : mem.memoryProperties.memoryHeaps[heap].size;
+    return budget.heapUsage[heap] + size > limit ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
+}
+
 // CPU-written arenas and readback spans live in system memory: the arena is
 // copied to device memory by citri_upload, so staging it in VRAM would hold a
 // second copy there while it loads, and the CPU writes cached memory faster.
@@ -333,6 +345,7 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
             while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
                    !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
             if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
+            CHECK(check_budget(c, i, req.size));
             VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = i};
             CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->workspace_memory));
             CHECK(vkBindBufferMemory(c->device, c->workspace, c->workspace_memory, 0));
@@ -348,20 +361,22 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
     CHECK(vkAllocateCommandBuffers(c->device, &ca, &c->cmd));
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     CHECK(vkBeginCommandBuffer(c->cmd, &begin));
-    c->profile_mode = getenv("CITRI_PROFILE_PROMPT") ? 1 : 0;
+    c->schedules[CITRI_PREFILL][0] = c->cmd;
+    c->recording_mode = CITRI_MODE(CITRI_PREFILL, 0);
+    // CITRI_PROFILE_PROMPT times the prompt batch, which citri_begin_prompt
+    // names; otherwise decode, unless a verification width is chosen.
+    c->profile_mode = getenv("CITRI_PROFILE_PROMPT") ? CITRI_MODE(CITRI_NONE, 0) : CITRI_MODE(CITRI_PREFILL, 0);
     const char *width = getenv("CITRI_PROFILE_VERIFY_WIDTH");
     if (width) {
-        // Match Qwen4VerifierGraph::WIDTH_MODES for the recorded windows.
-        static const uint8_t modes[] = {2,16,3,17,18,19,4};
         if (width[0] < '2' || width[0] > '8' || width[1]) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
-        c->profile_mode = modes[width[0] - '2'];
+        c->profile_mode = CITRI_MODE(CITRI_VERIFY, width[0] - '0');
     }
     c->timestamp_ns = timestamps ? props.limits.timestampPeriod : 0;
-    if (timestamps && (profile_decode || getenv("CITRI_PROFILE") || c->profile_mode)) {
+    if (timestamps && (profile_decode || getenv("CITRI_PROFILE") || getenv("CITRI_PROFILE_PROMPT") || width)) {
         VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MAX_TIMESTAMPS};
         CHECK(vkCreateQueryPool(c->device, &query, NULL, &c->timers));
-        if (c->profile_mode == 0) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+        if (c->profile_mode == c->recording_mode) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
     }
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[0]);
     *out = c;
@@ -434,6 +449,7 @@ static int allocate_local(Compute *c) {
     while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
            !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
     if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+    CHECK(check_budget(c, i, req.size));
     VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = req.size, .memoryTypeIndex = i};
     CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
@@ -685,37 +701,35 @@ void citri_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, uin
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
 
-// Record a second schedule against the same resident weights and recurrent state.
-int citri_begin_prompt(Compute *c) {
-    c->decode_cmd = c->cmd;
-    VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-    VkResult rc = vkAllocateCommandBuffers(c->device, &ca, &c->prompt_cmd);
-    if (rc != VK_SUCCESS) return rc;
-    c->cmd = c->prompt_cmd;
-    c->recording_mode = 1;
-    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    rc = vkBeginCommandBuffer(c->cmd, &begin);
-    if (rc == VK_SUCCESS && c->profile_mode == 1 && c->timers) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
-    return rc;
+static VkCommandBuffer *schedule(Compute *c, CitriMode mode) {
+    uint32_t kind = CITRI_MODE_KIND(mode), subtype = CITRI_MODE_SUBTYPE(mode);
+    return kind < CITRI_KINDS && subtype < CITRI_SUBTYPES ? &c->schedules[kind][subtype] : NULL;
 }
 
-// Extra reusable schedules share the resident arena (verification widths and
-// state copies). Each chain submission selects the same slot in every group.
-int citri_begin_extra(Compute *c, unsigned slot) {
-    if (slot >= EXTRA_COMMANDS || c->extra[slot]) return VK_ERROR_INITIALIZATION_FAILED;
-    if (!c->decode_cmd) c->decode_cmd = c->cmd;
+// Further schedules share the resident arena (prompt tails, verification
+// widths and state copies). Each chain submission selects the same mode in
+// every group.
+int citri_begin_extra(Compute *c, CitriMode mode) {
+    VkCommandBuffer *slot = schedule(c, mode);
+    if (!slot || *slot) return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-    VkResult rc = vkAllocateCommandBuffers(c->device, &ca, &c->extra[slot]);
+    VkResult rc = vkAllocateCommandBuffers(c->device, &ca, slot);
     if (rc != VK_SUCCESS) return rc;
-    c->cmd = c->extra[slot];
-    c->recording_mode = (int)slot + 2;
+    c->cmd = *slot;
+    c->recording_mode = mode;
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     rc = vkBeginCommandBuffer(c->cmd, &begin);
     if (rc == VK_SUCCESS && c->profile_mode == c->recording_mode && c->timers)
         vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
     return rc;
+}
+
+// The prompt batch: a prefill mode that CITRI_PROFILE_PROMPT times.
+int citri_begin_prompt(Compute *c, CitriMode mode) {
+    if (CITRI_MODE_KIND(mode) != CITRI_PREFILL) return VK_ERROR_INITIALIZATION_FAILED;
+    if (getenv("CITRI_PROFILE_PROMPT")) c->profile_mode = mode;
+    return citri_begin_extra(c, mode);
 }
 
 // The verifier copies disjoint live/saved state ranges under one dependency.
@@ -735,14 +749,13 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
     VkCommandBuffer cmds[n * count];
     uint32_t total = 0;
     for (uint32_t s = 0; s < n; ++s) {
-        uint32_t length = steps[2*s], mode = steps[2*s+1];
-        if (!length || length > count || mode >= 2 + EXTRA_COMMANDS) return VK_ERROR_INITIALIZATION_FAILED;
+        uint32_t length = steps[2*s];
+        CitriMode mode = steps[2*s+1];
+        if (!length || length > count) return VK_ERROR_INITIALIZATION_FAILED;
         for (uint32_t i = 0; i < length; ++i) {
-            Compute *c = groups[i];
-            VkCommandBuffer cmd = mode >= 2 ? c->extra[mode-2] :
-                                  mode == 1 ? c->prompt_cmd : (c->decode_cmd ? c->decode_cmd : c->cmd);
-            if (!cmd) return VK_ERROR_INITIALIZATION_FAILED;
-            cmds[total++] = cmd;
+            VkCommandBuffer *cmd = schedule(groups[i], mode);
+            if (!cmd || !*cmd) return VK_ERROR_INITIALIZATION_FAILED;
+            cmds[total++] = *cmd;
         }
     }
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = total, .pCommandBuffers = cmds};
@@ -750,26 +763,27 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
     return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;
 }
 
-int citri_run_chain(Compute **groups, uint32_t count, int mode) {
-    uint32_t step[] = {count,(uint32_t)mode};
+int citri_run_chain(Compute **groups, uint32_t count, CitriMode mode) {
+    uint32_t step[] = {count,mode};
     return run_sequence(groups,count,step,1);
 }
 
 // Feature injection writes committed K/V. Queue it immediately before the
 // forecast, so the CPU only waits for the completed candidate lattice.
-int citri_run_draft(Compute *c, uint32_t inject_mode) {
-    if (inject_mode!=2 && inject_mode!=3) return VK_ERROR_INITIALIZATION_FAILED;
-    uint32_t steps[]={1,inject_mode,1,0};
+int citri_run_draft(Compute *c, CitriMode inject) {
+    if (CITRI_MODE_KIND(inject) != CITRI_INJECT) return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t steps[]={1,inject,1,CITRI_MODE(CITRI_PREFILL,0)};
     return run_sequence(&c,1,steps,2);
 }
 
 // Prefix restoration is optional and belongs to the next target read. The
 // selected experts themselves are discovered entirely inside the FFN shaders.
-int citri_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint) {
-    if (count < 2 || restore < -1 || (restore > 13 && restore != 24)) return VK_ERROR_INITIALIZATION_FAILED;
+int citri_run_target(Compute **groups, uint32_t count, int head, CitriMode mode, CitriMode restore, int checkpoint) {
+    uint32_t kind = CITRI_MODE_KIND(restore);
+    if (count < 2 || (kind != CITRI_NONE && kind != CITRI_RESTORE && kind != CITRI_COMMIT)) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[6], n = 0, trunk = count-1;
-    if (restore >= 0) { steps[2*n] = trunk; steps[2*n+1] = (uint32_t)restore; ++n; }
-    if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = 5; ++n; }
+    if (kind != CITRI_NONE) { steps[2*n] = trunk; steps[2*n+1] = restore; ++n; }
+    if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = CITRI_MODE(CITRI_SAVE,0); ++n; }
     steps[2*n] = head ? count : trunk;
     steps[2*n+1] = mode;
     return run_sequence(groups,count,steps,n+1);

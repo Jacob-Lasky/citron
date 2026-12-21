@@ -81,6 +81,7 @@ class Citri::Engine::Qwen4::RX7900XTX
     @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
     @cache = PromptCache.new(@model,@vocab,@context_size,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,
                              sessions:sessions,ram_mib:budget,storage:storage,images:@images)
+    @cache.allocate(@defaults)
   end
 
   def close
