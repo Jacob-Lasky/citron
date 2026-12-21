@@ -79,26 +79,15 @@ class Citri::Engine::Qwen4::RX7900XTX
     attr_writer :reference
     attr_reader :scratch_bytes, :tail_modes
 
-    # A cached graph serves every prompt of a server, so its tails are the
-    # powers of two below the batch: any remainder takes each at most once.
-    # The values are command slots (modes).
-    CACHED_TAILS = [[2048,28],[1024,26],[512,29],[256,27],[128,30],[64,25],[32,14],[16,20],[8,21],[4,31],[2,32]].freeze
+    # Tail schedules: the powers of two below the batch, so that any remainder
+    # takes each at most once, whatever the prompt. The values are command
+    # slots (modes).
+    TAILS = [[2048,28],[1024,26],[512,29],[256,27],[128,30],[64,25],[32,14],[16,20],[8,21],[4,31],[2,32]].freeze
 
-    # Tail schedules of the widths below the batch. One-shot generation knows
-    # its prompt: record a full-size matrix schedule for the aligned part of
-    # its remainder; the final short schedule consumes real tokens only.
-    def self.tail_modes(batch, tokens=nil, cached:false)
-      return CACHED_TAILS.select { |width,_| width < batch } if cached
-      bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
-      short = tokens ? tokens%batch%32 : 0
-      modes = [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
-      return modes unless batch == 4096 && tokens
-      modes.concat([[batch-128,25],[1024,26],[256,27]])
-      modes.uniq(&:first).sort_by { |width,_| -width }
-    end
+    def self.tail_modes(batch) = TAILS.select { |width,_| width < batch }
 
-    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,cached:false,adapter:nil,pass:0,**options)
-      @tail_modes = self.class.tail_modes(batch,prompt_tokens,cached:cached)
+    def initialize(model,layers,capacity,batch:,adapter:nil,pass:0,**options)
+      @tail_modes = self.class.tail_modes(batch)
       @shared_scratch = batch >= 1024 && !layers.empty?
       @retain_output = adapter && (layers.last == 11 || (layers.last == 27 && pass < 2))
       if pass.positive?

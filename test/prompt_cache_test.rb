@@ -95,15 +95,15 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
-  def test_cached_tails_split_any_remainder_independently_of_the_first_prompt
+  def test_tails_split_any_remainder
     graph = Citri::Engine::Qwen4::RX7900XTX::Qwen4PromptGraph
-    [4096,768,512].each do |batch|
-      modes = graph.tail_modes(batch,nil,cached:true)
-      [0,16,511,1024,4095].each { |first| assert_equal modes, graph.tail_modes(batch,first,cached:true) }
+    [4096,2048].each do |batch|
+      modes = graph.tail_modes(batch)
       widths, slots = modes.transpose
       assert_equal widths.uniq.sort.reverse, widths
       assert_equal slots.uniq, slots
       assert slots.all? { |slot| slot.between?(2,32) }
+      assert_empty slots & [Citri::Engine::Qwen4::RX7900XTX::Compute::SAVE_STATE,Citri::Engine::Qwen4::RX7900XTX::Compute::LOAD_STATE]
       # Largest first, each at most once, leaves at most one token for the
       # one-row schedule.
       (0...batch).each do |n|
@@ -149,19 +149,6 @@ class PromptCacheTest < Minitest::Test
   def warm(cache, ids, key=nil, reuse:true)
     cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key)
     cache.cached_tokens
-  end
-
-  def test_wide_cached_graph_keeps_large_tails_after_a_short_first_request
-    [31,511,1025,3969].each do |tokens|
-      modes = Citri::Engine::Qwen4::RX7900XTX::Qwen4PromptGraph.tail_modes(4096,tokens)
-      widths, slots = modes.transpose
-      assert_equal widths.uniq.sort.reverse, widths
-      assert_includes widths, 3968
-      assert_includes widths, 1024
-      assert_includes widths, 256
-      assert_equal slots.uniq, slots
-      assert_empty slots & [Citri::Engine::Qwen4::RX7900XTX::Compute::SAVE_STATE,Citri::Engine::Qwen4::RX7900XTX::Compute::LOAD_STATE]
-    end
   end
 
   def test_four_sessions_restore_exact_rows_and_evict_the_least_recently_used

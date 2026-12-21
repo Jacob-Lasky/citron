@@ -18,7 +18,7 @@ abort parser.to_s unless ARGV.size == 1
 model = Citri::Engine::Qwen4::RX7900XTX::GGUF.new(ARGV.first)
 layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
 Citri::Engine::Qwen4::RX7900XTX::Graph.check_temporaries = true
-options = {prompt_tokens: 4096, prompt_cache_layer: layers-1}
+options = {prompt_cache_layer: layers-1}
 failed = false
 batches.each do |batch|
   {'completion' => Citri::Engine::Qwen4::RX7900XTX::Qwen4CompletionGraph, 'verifier' => Citri::Engine::Qwen4::RX7900XTX::Qwen4VerifierGraph}.each do |kind, graph|
