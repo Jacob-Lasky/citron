@@ -6,10 +6,10 @@
 require_relative '../lib/citri/engine/qwen4/rx7900xtx/qwen4_verifier'
 require 'optparse'
 
-batches = [8, 64, 128, 256, 512, 768, 1024]
+batches = [8, 64, 128, 256, 512, 1024]
 capacity = 8192
 parser = OptionParser.new do |opts|
-  opts.banner = "Usage: #{$0} [--batches 64,768] [--context N] MODEL.gguf"
+  opts.banner = "Usage: #{$0} [--batches 64,1024] [--context N] MODEL.gguf"
   opts.on('--batches LIST', Array, 'Prompt batch widths') { |list| batches = list.map { |n| Integer(n) } }
   opts.on('--context N', Integer, 'Context size (default 8192)') { |n| capacity = n }
 end

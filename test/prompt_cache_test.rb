@@ -43,6 +43,13 @@ class PromptCacheTest < Minitest::Test
     assert_equal 2048, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(looped: true)
   end
 
+  def test_batches_are_powers_of_two
+    [0,3,768,8192].each do |batch|
+      error = assert_raises(ArgumentError) { Citri::Engine::Qwen4::RX7900XTX::Qwen4.new(nil,[],1,batch:batch) }
+      assert_match(/power of two/, error.message)
+    end
+  end
+
   def test_vulkan_kv_chunks
     skip unless ENV['CITRI_VULKAN_MODEL'] && defined?(Citri::Engine::Qwen4::RX7900XTX::Compute::Context)
     vk = Citri::Engine::Qwen4::RX7900XTX::Compute

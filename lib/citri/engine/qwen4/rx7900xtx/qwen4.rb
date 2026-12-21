@@ -26,7 +26,11 @@ class Citri::Engine::Qwen4::RX7900XTX
     def self.prefill_batch(looped: nil) = looped ? LOOPED_PREFILL_BATCH : PREFILL_BATCH
 
     def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRI_SPLIT_FFN'), **kwargs)
-      raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)
+      # Each batch is a prefill mode: 2^n rows, n from 0 to Compute::SUBTYPES-1.
+      largest = 1 << (Compute::SUBTYPES-1)
+      unless batch.is_a?(Integer) && batch.between?(1,largest) && (batch & (batch-1)).zero?
+        raise ArgumentError, "batch must be a power of two from 1 to #{largest}, not #{batch}"
+      end
       @prompt_cache_layer = prompt_cache_layer
       @unused_prompt_queries = []
       @pool_score_grids = {}
