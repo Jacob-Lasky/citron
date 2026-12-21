@@ -16,6 +16,10 @@ class Citri::Engine::Qwen4::RX7900XTX
       @model, @vocab, @draft, @gpu_index = model, vocab, draft, gpu_index
     end
 
+    # Allocates the device state of requests with these sampling settings,
+    # so that a context the card cannot hold fails before the first request.
+    def allocate(sampling) = bind(prepare_sampling(sampling, []), 0)
+
     private
 
     def prepare_sampling(sampling, ids) = sampling.for_generation(@vocab, ids)
