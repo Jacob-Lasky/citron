@@ -88,8 +88,9 @@ class Citri::Engine::Qwen4::RX7900XTX
       timings&.finish_prompt
       if @drafter
         adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
-        DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
-                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
+        _,_,drafted,accepted, = DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
+                                               Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
+        timings&.record_drafts(drafted,accepted)
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)
