@@ -32,8 +32,8 @@ class ServerTest < Minitest::Test
     req = Request.new(path, 'POST', JSON.generate(data))
     Citron::Vocab.stub(:tokens,[11,12]) do
       Citron::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
-        generate = lambda do |ids, limit, timings:, sampling:, seed:, **, &emit|
-          yield sampling, seed, limit if block_given?
+        generate = lambda do |ids, limit, timings:, sampling:, seed:, **options, &emit|
+          yield sampling, seed, limit, options if block_given?
           timings.start_prompt(ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0), @cache.cached_tokens)
           timings.finish_prompt
           pieces.each_index(&emit) unless limit.zero?
@@ -219,6 +219,25 @@ class ServerTest < Minitest::Test
     assert_equal 'lookup',call.dig('function','name')
     assert_equal '{}',call.dig('function','arguments')
     assert_equal 'tool_calls',events.last.dig('choices',0,'finish_reason')
+  end
+
+  def test_tool_call_is_parsed_after_budget_closes_thinking
+    @server.instance_variable_set(:@end_thinking, 1)
+    @server.instance_variable_set(:@tool_start, 2)
+    @server.instance_variable_set(:@tool_end, 4)
+    data = {messages:[{role:'user',content:'Look it up.'}],reasoning_effort:'high',reasoning_budget_tokens:1,
+            tools:[{type:'function',function:{name:'lookup'}}]}
+    status, body = request(data,pieces:['work','','',"<function=lookup>\n</function>",'']) do |_,_,_,opts|
+      assert_equal 1,opts[:reasoning_budget]
+      assert_equal 1,opts[:end_thinking]
+    end
+    assert_equal 200,status
+    message = JSON.parse(body).dig('choices',0,'message')
+    assert_equal 'work',message['reasoning_content']
+    assert_equal 'lookup',message.dig('tool_calls',0,'function','name')
+    [nil,false,1.5,'4',-2].each do |invalid|
+      assert_equal 400,request(data.merge(reasoning_budget_tokens:invalid)).first
+    end
   end
 
   def test_ui_pre_encode_never_generates_a_continuation

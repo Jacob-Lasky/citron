@@ -25,6 +25,11 @@ class PromptCacheTest < Minitest::Test
       @tokens.concat(ids)
       yield n,ids.size
     end
+    attr_writer :langfix_phase
+    def step(token)
+      prefill([token]) { }
+      token
+    end
     def transfer_kv(n, data, stored_tokens=nil)
       if stored_tokens
         @rows = data.first(n)
@@ -159,6 +164,24 @@ class PromptCacheTest < Minitest::Test
   def warm(cache, ids, key=nil, reuse:true)
     cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key)
     cache.cached_tokens
+  end
+
+  def test_reasoning_budget_in_generation_and_cached_history
+    [[0,[5,5,5],[9,5,5]], [1,[5,5,5],[5,9,5]],
+     [2,[9,5,5],[9,5,5]], [3,[5,5,5],[5,5,5]],
+     [nil,[5,5,5],[5,5,5]]].each do |budget,samples,expected|
+      with_cache do |cache|
+        tokens = []
+        Citron::Vocab.stub(:eog?,false) do
+          @sampling.stub(:sample, ->(*) { samples.shift }) do
+            cache.generate([1,2],3,sampling:@sampling,seed:1,reuse:true,key:'A',
+                           reasoning_budget:budget,end_thinking:9) { |id| tokens << id }
+          end
+        end
+        assert_equal expected,tokens
+        assert_equal 4,warm(cache,[1,2]+expected+[8],'A')
+      end
+    end
   end
 
   def test_wide_cached_graph_keeps_large_tails_after_a_short_first_request

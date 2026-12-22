@@ -123,7 +123,7 @@ module Citron
       [[@spill.store(parts),parts.map(&:bytesize),target.last],draft]
     end
 
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, reasoning_budget: nil, end_thinking: nil, &emit)
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
       boundary = ids.size - 1
@@ -186,6 +186,10 @@ module Citron
                        Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
       else
         limit.times do |i|
+          # Feed the same closing token to the output parser and the model so
+          # a cached continuation sees exactly the history returned to the client.
+          token = end_thinking if reasoning_budget == i
+          reasoning_budget = nil if token == end_thinking
           break if Vocab.eog?(@vocab,token)
           yield token
           sampling = sampling.after_token(token)
