@@ -216,6 +216,10 @@ module Citron
         effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
         effort = data['reasoning_effort'] if data['reasoning_effort']
       end
+      budget = data.fetch('reasoning_budget_tokens', -1)
+      raise ArgumentError, 'reasoning_budget_tokens must be an integer >= -1' unless budget.is_a?(Integer) && budget >= -1
+      budget = nil if budget == -1 || !chat || effort == 'off'
+      raise ArgumentError, 'reasoning_budget_tokens with draft decoding is unsupported' if budget && @draft
       sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
       text = chat ? conversation.prompt(sampling) : data['prompt']
@@ -247,7 +251,7 @@ module Citron
       timings = Timings.new
       generate = proc do |&emit|
         @slot.synchronize do
-          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
+          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, budget, &emit)
           stats = timings.to_h
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
@@ -329,14 +333,15 @@ module Citron
       ids.flat_map { |id| id == Images::TOKEN ? expanded.shift : id }
     end
 
-    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
+    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, budget)
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)
       call_bytes = nil
       calls = 0
       reason = catch(:stop) do
-        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings) do |id|
+        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
+                        reasoning_budget: budget, end_thinking: @end_thinking) do |id|
           timings.record_token
           if call_bytes && id == @tool_end
             body = call_bytes.force_encoding('UTF-8').scrub
