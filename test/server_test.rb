@@ -204,6 +204,22 @@ class ServerTest < Minitest::Test
                  ids.map { |id| id >= 900 ? "[#{specials.assoc(id)[1]}]" : id.chr }.join.b
   end
 
+  def test_tool_call_is_parsed_after_budget_closes_thinking
+    @server.instance_variable_set(:@end_thinking, 1)
+    @server.instance_variable_set(:@tool_start, 2)
+    @server.instance_variable_set(:@tool_end, 4)
+    data = {messages:[{role:'user',content:'Look it up.'}],reasoning_effort:'high',reasoning_budget_tokens:1,
+            tools:[{type:'function',function:{name:'lookup'}}]}
+    status, body = request(data,pieces:['work','','',"<function=lookup>\n</function>",''])
+    assert_equal 200,status
+    message = JSON.parse(body).dig('choices',0,'message')
+    assert_equal 'work',message['reasoning_content']
+    assert_equal 'lookup',message.dig('tool_calls',0,'function','name')
+    [nil,false,1.5,'4',-2].each do |invalid|
+      assert_equal 400,request(data.merge(reasoning_budget_tokens:invalid)).first
+    end
+  end
+
   def test_streamed_tool_call_uses_openai_delta
     @server.instance_variable_set(:@tool_start, 0)
     @server.instance_variable_set(:@tool_end, 2)

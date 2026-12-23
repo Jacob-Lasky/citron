@@ -25,6 +25,10 @@ class PromptCacheTest < Minitest::Test
       @tokens.concat(ids)
       yield n,ids.size
     end
+    def step(id)
+      prefill([id]) { }
+      [5,0].pack("L<e")
+    end
     def transfer_kv(n, data, stored_tokens=nil)
       if stored_tokens
         @rows = data.first(n)
@@ -156,6 +160,22 @@ class PromptCacheTest < Minitest::Test
   def warm(cache, ids, key=nil, reuse:true)
     cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key)
     cache.cached_tokens
+  end
+
+  def test_forced_close_remains_in_cached_history
+    engine = Citri::Engine::Qwen4::RX7900XTX
+    @sampling = engine::Sampling.new(reasoning_budget: 1, temperature: 0)
+    tags = {'<think>' => [8], '</think>' => [9]}
+    with_cache do |cache|
+      engine::Vocab.stub(:tokens, ->(_, text) { tags.fetch(text) }) do
+        engine::Vocab.stub(:eog?, false) do
+          tokens = []
+          cache.generate([1,8],3,sampling:@sampling,seed:1,reuse:true,key:'A') { |id| tokens << id }
+          assert_equal [5,9,5], tokens
+          assert_equal 4, warm(cache,[1,8]+tokens+[7],'A')
+        end
+      end
+    end
   end
 
   def test_four_sessions_restore_exact_rows_and_evict_the_least_recently_used

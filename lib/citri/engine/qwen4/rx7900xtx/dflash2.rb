@@ -74,7 +74,7 @@ class Citri::Engine::Qwen4::RX7900XTX
       while live
         sampling = sampling.after_token(anchor)
         pos = v.position
-        if pos+width>capacity
+        if sampling.force_close? || pos+width>capacity
           handle.flush_injection
           anchor = sampling.sample(v.step(anchor),rng)
           handle.inject(pos,1)
@@ -106,11 +106,13 @@ class Citri::Engine::Qwen4::RX7900XTX
     end
 
     def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil)
+      return [] if sampling.force_close?
       raw = handle.lattice(pos,anchor)
       predecessor = 0
       proposals = []
       confidences = [] if adaptive
       (width-1).times do |i|
+        break if sampling.force_close?
         ids = raw.byteslice(i*1088,64).unpack('e16').map(&:to_i)
         logits = raw.byteslice(i*1088+64*(1+predecessor),64).unpack('e16')
         # Stop before drawing the next proposal, so all retained draws still
