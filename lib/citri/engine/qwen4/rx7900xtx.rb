@@ -114,7 +114,7 @@ class Citri::Engine::Qwen4::RX7900XTX
       effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
       effort = data['reasoning_effort'] if data['reasoning_effort']
     end
-    sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(request.sampling))
+    sampling = Sampling.new(reasoning: effort, reasoning_budget: (request.reasoning_budget_tokens unless effort == 'off'), draft: @draft, **@sampling_options.merge(request.sampling))
     conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if request.chat
     text = request.chat ? conversation.prompt(sampling) : data['prompt']
     raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?

@@ -12,9 +12,10 @@ class Citri::Engine::Qwen4::RX7900XTX
       new(reasoning: reasoning, **options)
     end
 
-    def initialize(reasoning: nil, draft: nil, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
+    def initialize(reasoning: nil, reasoning_budget: nil, draft: nil, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                    min_p: 0.0, presence_penalty: nil, repetition_penalty: 1.0)
       raise ArgumentError, 'unknown reasoning effort' if reasoning && !EFFORTS.include?(reasoning)
+      @reasoning_budget = reasoning_budget
       @reasoning = reasoning
       @temperature = Float(temperature || (reasoning == 'off' ? 0.7 : 1.0))
       @reasoning_temperature = Float(reasoning_temperature) unless reasoning_temperature.nil?
@@ -37,18 +38,29 @@ class Citri::Engine::Qwen4::RX7900XTX
     # Formatted chat begins generation just after <think> or </think>. For raw
     # input only an explicit opening token at the end enables the override.
     def for_generation(vocab, ids)
-      return self if @reasoning_temperature.nil? || @reasoning_temperature == @temperature
+      return self if @reasoning_budget.nil? && (@reasoning_temperature.nil? || @reasoning_temperature == @temperature)
       return self unless ids.last == Vocab.tokens(vocab, '<think>').fetch(0)
       dup.start_thinking(self, Vocab.tokens(vocab, '</think>').fetch(0))
     end
 
     protected def start_thinking(answer, end_token)
       @answer, @end_token = answer, end_token
-      @temperature = @reasoning_temperature
+      @temperature = @reasoning_temperature || @temperature
       self
     end
 
-    def after_token(id) = id == @end_token ? @answer : self
+    def force_close? = @answer && @reasoning_budget == 0
+
+    def after_token(id)
+      return @answer if id == @end_token
+      return self unless @answer && @reasoning_budget
+      # Proposal and verifier advance independently until a prefix is accepted.
+      dup.tap { |next_phase| next_phase.consume_reasoning_token }
+    end
+
+    protected def consume_reasoning_token
+      @reasoning_budget -= 1
+    end
     def greedy_throughout? = @temperature.zero? && (!@answer || @answer.temperature.zero?)
 
     def penalties? = !@presence_penalty.zero? || @repetition_penalty != 1.0
@@ -70,6 +82,7 @@ class Citri::Engine::Qwen4::RX7900XTX
     end
 
     def target(row)
+      return {@end_token => 1.0} if force_close?
       ids, logits = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).to_a.transpose
       Sampling.distribution(ids,logits,@temperature,@top_p,@min_p)
     end

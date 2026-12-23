@@ -19,6 +19,25 @@ class PhaseSamplingTest < Minitest::Test
     ids.zip(logits).flatten.pack('L<e' * ids.size)
   end
 
+  def test_budget_counts_only_committed_tokens
+    [0, 2].each do |budget|
+      answer = Citri::Engine::Qwen4::RX7900XTX::Sampling.new(reasoning_budget: budget, temperature: 0)
+      tags = {'<think>' => [OPEN], '</think>' => [CLOSE]}
+      Citri::Engine::Qwen4::RX7900XTX::Vocab.stub(:tokens, ->(_, text) { tags.fetch(text) }) do
+        phase = answer.for_generation(nil, [OPEN])
+        assert_same answer, phase.after_token(CLOSE)
+        budget.times do
+          assert_equal 3, phase.sample(row([3], [0]), Random.new(1))
+          phase.after_token(4) # Discarded speculative branch.
+          phase = phase.after_token(3)
+        end
+        assert_equal CLOSE, phase.sample(row([3], [0]), Random.new(1))
+        assert_empty Citri::Engine::Qwen4::RX7900XTX::DFlash2.propose(nil, 0, 3, 8, phase, nil, 0)
+        assert_equal 3, phase.after_token(CLOSE).sample(row([3], [0]), Random.new(1))
+      end
+    end
+  end
+
   def test_langfix_skips_reasoning_until_the_close_is_consumed
     tags = {'<think>' => [OPEN], '</think>' => [CLOSE], '<|im_start|>' => [92], '<|im_end|>' => [93]}
     Citri::Engine::Qwen4::RX7900XTX::Vocab.stub(:tokens, ->(_, text) { tags.fetch(text) }) do
