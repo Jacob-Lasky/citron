@@ -250,8 +250,12 @@ class ServerTest < Minitest::Test
       assert_equal 400,status
       assert_equal 'invalid_request_error',JSON.parse(body).dig('error','type')
     end
-    status,_ = request({model:'absent',prompt:'x'},'/v1/completions')
-    assert_equal 404,status
+  end
+
+  def test_model_alias_selects_the_loaded_engine
+    status,body = request({model:'client-alias',prompt:'x'},'/v1/completions', pieces:['hello'])
+    assert_equal 200,status
+    assert_equal 'hello',JSON.parse(body).dig('choices',0,'text')
   end
 
   def test_requests_without_a_seed_sample_with_their_own
